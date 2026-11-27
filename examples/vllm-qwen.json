@@ -1,0 +1,18 @@
+{
+  "index": {
+    "scene_turns": 8,
+    "fan_in": 10
+  },
+  "search": {
+    "seed_k": 32,
+    "hops": 2,
+    "graph_weight": 0.25,
+    "relations": ["entity", "semantic"]
+  },
+  "writer_options": {
+    "chat_template_kwargs": {"enable_thinking": false}
+  },
+  "reader_options": {
+    "chat_template_kwargs": {"enable_thinking": false}
+  }
+}

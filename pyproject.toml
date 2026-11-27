@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "idxmem"
+version = "0.1.0"
+description = "An append-only conversation store with a hierarchical graph index"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = []
+
+[project.optional-dependencies]
+tokenizer = ["tokenizers>=0.20,<1"]
+
+[project.scripts]
+idxmem = "idxmem.cli:main"
+
+[project.urls]
+Repository = "https://github.com/Concyclics/IdxMem"
+
+[tool.setuptools.packages.find]
+where = ["src"]
