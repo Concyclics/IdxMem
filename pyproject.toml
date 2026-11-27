@@ -13,6 +13,7 @@ dependencies = []
 
 [project.optional-dependencies]
 tokenizer = ["tokenizers>=0.20,<1"]
+neo4j = ["neo4j>=5.28,<7"]
 
 [project.scripts]
 idxmem = "idxmem.cli:main"

@@ -37,6 +37,26 @@ idxmem --db atlas.sqlite3 --config examples/vllm-qwen.json ask \
 
 `build --watch` runs index maintenance in its own process. You can append and search with the same database while the worker is running. `status` reports graph freshness, published revisions, and model token usage. `graph` exports the active nodes, typed links, and source pointers as JSON.
 
+## Optional Neo4j graph backend
+
+SQLite is the default backend and the source of truth for raw turns, embeddings, and committed graph revisions. Neo4j serves a secondary index of summary nodes, hierarchy links, typed cross-session links, and turn IDs. The application continues to run candidate ranking, graph expansion limits, and evidence packing with the same rules on both backends.
+
+Install the optional driver and connect to a Neo4j 5.26 or later server. Supply the password through `IDXMEM_NEO4J_PASSWORD`. The publishing account needs permission to create uniqueness constraints on its first sync and to write the projection.
+
+```bash
+python -m pip install '.[neo4j,tokenizer]'
+export IDXMEM_NEO4J_URI=bolt://127.0.0.1:7687
+export IDXMEM_NEO4J_USER=neo4j
+export IDXMEM_NEO4J_DATABASE=neo4j
+
+idxmem --db atlas.sqlite3 --config examples/vllm-qwen.json sync-graph
+idxmem --db atlas.sqlite3 --config examples/vllm-qwen.json status
+```
+
+Use the same model and index configuration that created the SQLite bank. The first sync projects its entire committed graph. Subsequent syncs publish changed nodes and affected links from SQLite's revision journal, which is retained for catch-up. `build` and `build --watch` sync automatically after local maintenance. With the Python API, pass a `Neo4jGraphStore` as `graph_store` to `IdxMem`, call `memory.sync_graph()` after refreshing, and close the backend when finished. Custom graph backends can implement the `GraphStore` protocol.
+
+Queries use Neo4j when its published revision matches the SQLite snapshot. On connection failure or revision mismatch, they read the same graph directly from SQLite. New raw turns remain searchable immediately on append. `status` reports the local and remote revisions and the projection state. Separate SQLite banks share one Neo4j database safely. If you copy a SQLite file to create a divergent bank, use a separate Neo4j database for the copy.
+
 ## Python API
 
 ```python
@@ -92,5 +112,7 @@ The runner exports per-question verbatim sources, evidence Recall, complete cove
 python -m pip install -e .
 python -m unittest discover -s tests -v
 ```
+
+To include the Neo4j integration tests, install `.[neo4j]` and set `IDXMEM_TEST_NEO4J_URI` and `IDXMEM_TEST_NEO4J_PASSWORD` for a disposable database. The optional `IDXMEM_TEST_NEO4J_USER` and `IDXMEM_TEST_NEO4J_DATABASE` both default to `neo4j`.
 
 Licensed under the [MIT License](LICENSE).

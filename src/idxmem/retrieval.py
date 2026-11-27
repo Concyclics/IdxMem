@@ -1,10 +1,11 @@
 """Dense raw-turn seeding, bounded graph expansion and whole-turn packing."""
 
-from collections import Counter, defaultdict
+from collections import Counter
 from heapq import heappop, heappush
 from itertools import count
 from typing import Sequence
 
+from .graph import GraphView
 from .index import cosine, terms
 from .types import Edge, Evidence, Node, SearchConfig, SearchResult, TokenCounter, Turn
 
@@ -18,7 +19,7 @@ def traversal_priority(edge: Edge, question_terms: set[str], target: Node) -> fl
 
 def search(
     query: str, query_vector: Sequence[float], records: list[tuple[Turn, tuple[float, ...]]],
-    nodes: dict[str, Node], relations: Sequence[Edge], config: SearchConfig, counter: TokenCounter,
+    graph: GraphView | None, config: SearchConfig, counter: TokenCounter,
 ) -> SearchResult:
     turns = {turn.id: turn for turn, _ in records}
     raw_scores = {turn.id: cosine(query_vector, vector) for turn, vector in records}
@@ -28,7 +29,7 @@ def search(
     protected = seeds[:config.protected_seeds]
     protected_set = set(protected)
     candidates = {uid: (raw_scores[uid], ()) for uid in seeds}
-    expanded: dict[str, tuple[float, tuple[Edge, ...]]] = {}
+    expanded: dict[str, tuple[Node, float, tuple[Edge, ...]]] = {}
 
     def admit(uid, score, path):
         if uid in candidates:
@@ -43,35 +44,29 @@ def search(
             del candidates[weakest]
         candidates[uid] = (score, path)
 
-    if config.hops and config.graph_weight and nodes:
-        scenes = {ref: n.id for n in nodes.values() if not n.children for ref in n.source_ids}
-        parents = {ref: n.id for n in nodes.values() for ref in n.children}
-        adjacency = defaultdict(list)
-        for edge in relations:
-            if edge.relation in config.relations:
-                adjacency[edge.source].append(edge)
-
+    if graph is not None and seeds:
+        scenes = graph.seeds(seeds)
         question_terms = set(terms(query))
         queue, sequence = [], count()
         states = {}
 
-        def enqueue(uid, depth, strength, path):
-            state = (uid, depth)
+        def enqueue(node, depth, strength, path):
+            state = (node.id, depth)
             if strength > states.get(state, -1.0):
                 states[state] = strength
-                heappush(queue, (-strength, depth, next(sequence), uid, path))
+                heappush(queue, (-strength, depth, next(sequence), node, path))
 
         for uid in seeds:
             if uid in scenes:
                 enqueue(scenes[uid], 0, (1.0 + raw_scores[uid]) / 2, ())
 
         while queue and len(expanded) < config.max_nodes:
-            negative, depth, _, uid, path = heappop(queue)
+            negative, depth, _, node, path = heappop(queue)
             strength = -negative
+            uid = node.id
             if uid in expanded:
                 continue
-            node = nodes[uid]
-            expanded[uid] = (strength, path)
+            expanded[uid] = (node, strength, path)
             if not node.children:
                 for ref in node.source_ids:
                     if ref in turns and ref not in protected_set:
@@ -80,19 +75,20 @@ def search(
                             admit(ref, raw_scores[ref] + config.graph_weight * strength, evidence_path)
             if depth == config.hops:
                 continue
-            neighbor_ids = (*node.children, *([parents[uid]] if uid in parents else []))
-            neighbors = [Edge(uid, target, "hierarchy", .8, "Same session") for target in neighbor_ids]
+            adjacency = graph.neighbors(node, config.relations)
+            neighbors = [(edge, target) for edge, target in adjacency if edge.relation == "hierarchy"]
             counts = Counter()
-            typed = sorted(adjacency[uid], key=lambda edge: (
-                -traversal_priority(edge, question_terms, nodes[edge.target]), edge.relation, edge.target))
-            for edge in typed:
+            typed = sorted(((edge, target) for edge, target in adjacency if edge.relation != "hierarchy"),
+                           key=lambda link: (-traversal_priority(link[0], question_terms, link[1]),
+                                             link[0].relation, link[0].target))
+            for edge, target in typed:
                 if counts[edge.relation] < config.neighbors_per_type:
-                    neighbors.append(edge)
+                    neighbors.append((edge, target))
                     counts[edge.relation] += 1
-            for edge in neighbors:
+            for edge, target in neighbors:
                 if edge.target not in expanded:
-                    weight = traversal_priority(edge, question_terms, nodes[edge.target])
-                    enqueue(edge.target, depth + 1, strength * (.9 * weight), (*path, edge))
+                    weight = traversal_priority(edge, question_terms, target)
+                    enqueue(target, depth + 1, strength * (.9 * weight), (*path, edge))
 
     selected, blocks = [], []
 
@@ -112,8 +108,7 @@ def search(
 
     if config.summaries:
         # Prefer local annotations with explicit source pointers after verbatim evidence.
-        for uid, (strength, path) in sorted(expanded.items(), key=lambda item: (-item[1][0], item[0])):
-            node = nodes[uid]
+        for uid, (node, strength, path) in sorted(expanded.items(), key=lambda item: (-item[1][1], item[0])):
             summary = node.description.summary
             refs = ", ".join(node.source_ids)
             offer(Evidence("summary", uid, node.source_ids, summary, strength, path),

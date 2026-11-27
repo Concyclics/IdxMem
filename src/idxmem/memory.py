@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterable, Sequence
 
+from .graph import GraphBackendError, GraphStore, GraphVersion, LocalGraph
 from .index import build_tree, link_sessions, parse_description, unit_vectors
 from .retrieval import search
 from .storage import Store, load_turn, wire
@@ -23,11 +24,13 @@ class IdxMem:
     def __init__(
         self, path: str | Path, *, embedder: EmbeddingModel, writer: LanguageModel,
         counter: TokenCounter, reader: LanguageModel | None = None, index: IndexConfig | None = None,
+        graph_store: GraphStore | None = None,
     ):
         self.embedder = embedder
         self.writer = writer
         self.reader = reader if reader is not None else writer
         self.counter = counter
+        self.graph_store = graph_store
         self.index = index if index is not None else IndexConfig()
         persisted_config = asdict(self.index)
         del persisted_config["workers"]
@@ -123,6 +126,8 @@ class IdxMem:
             active = self.store.nodes(db)
             active.update(nodes)
             edges = [edge for _, peer in peer_roots for edge in link_sessions(root, active[peer], active, self.index)]
+            affected = self.store.edge_sources(db, session_id) | nodes.keys() | old.keys()
+            affected.update(uid for edge in edges for uid in (edge.source, edge.target))
             # Preserve edges between sessions whose trees were not republished.
             db.execute("DELETE FROM edges WHERE source IN (SELECT id FROM nodes WHERE session_id=?) "
                        "OR target IN (SELECT id FROM nodes WHERE session_id=?)", (session_id, session_id))
@@ -130,6 +135,7 @@ class IdxMem:
             self.store.save_nodes(db, (nodes[uid] for uid in sorted(new_ids)))
             self.store.save_edges(db, edges)
             db.execute("UPDATE sessions SET indexed_revision=?, root=? WHERE id=?", (revision, root.id, session_id))
+            self.store.publish_graph(db, old.keys() ^ nodes.keys(), affected)
         return RefreshResult(session_id, revision, True, len(new_ids), len(reused))
 
     def pending_sessions(self, *, limit: int | None = None) -> tuple[str, ...]:
@@ -142,6 +148,17 @@ class IdxMem:
     def refresh_pending(self, *, limit: int | None = None) -> list[RefreshResult]:
         return [self.refresh(uid) for uid in self.pending_sessions(limit=limit)]
 
+    def sync_graph(self) -> GraphVersion:
+        """Publish the latest committed graph to the configured backend."""
+        if self.graph_store is None:
+            raise ValueError("Graph synchronization requires a secondary graph backend")
+        bank = self.store.graph_bank
+        previous = self.graph_store.version(bank)
+        version, delta = self.store.graph_delta(previous, self.index.links_per_type)
+        if version != previous:
+            self.graph_store.publish(bank, previous, version, delta)
+        return version
+
     def search(self, question: str, config: SearchConfig | None = None) -> SearchResult:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("Question must be a nonempty string")
@@ -153,11 +170,17 @@ class IdxMem:
             self.store.check_dimensions(db, len(vector))
             records = [(load_turn(r), tuple(json.loads(r["vector"]))) for r in
                        db.execute("SELECT id,session_id,speaker,text,timestamp,vector FROM turns ORDER BY sequence")]
-            nodes, edges = {}, []
-            if config.hops and config.graph_weight:
-                nodes = self.store.nodes(db)
-                edges = self.store.edges(db, self.index.links_per_type)
-        return search(question, vector, records, nodes, edges, config, self.counter)
+            if not records or not config.hops or not config.graph_weight:
+                return search(question, vector, records, None, config, self.counter)
+            if self.graph_store is not None:
+                version = self.store.graph_version(db)
+                try:
+                    return self.graph_store.read(self.store.graph_bank, version,
+                                                 lambda graph: search(question, vector, records, graph, config, self.counter))
+                except GraphBackendError:
+                    pass
+            local = LocalGraph(self.store.nodes(db), self.store.edges(db, self.index.links_per_type))
+        return search(question, vector, records, local, config, self.counter)
 
     def ask(self, question: str, config: SearchConfig | None = None, *, max_tokens: int = 512) -> Answer:
         if type(max_tokens) is not int or max_tokens < 1:
@@ -186,13 +209,24 @@ class IdxMem:
     def status(self) -> dict:
         with self.store.transaction() as db:
             sessions = [dict(row) for row in db.execute("SELECT * FROM sessions ORDER BY id")]
-            return {
+            status = {
                 "turns": db.execute("SELECT COUNT(*) FROM turns").fetchone()[0],
                 "nodes": db.execute("SELECT COUNT(*) FROM nodes").fetchone()[0],
                 "edges": len(self.store.edges(db, self.index.links_per_type)),
                 "pending_sessions": sum(row["revision"] != row["indexed_revision"] for row in sessions),
                 "sessions": sessions,
             }
+            if self.graph_store is not None:
+                local = self.store.graph_version(db)
+        if self.graph_store is not None:
+            try:
+                remote = self.graph_store.version(self.store.graph_bank)
+                projection = {"state": "current" if remote == local else "pending",
+                              "remote_revision": remote.sequence if remote is not None else None}
+            except GraphBackendError:
+                projection = {"state": "unavailable", "remote_revision": None}
+            status["graph_projection"] = {"bank": self.store.graph_bank, "local_revision": local.sequence, **projection}
+        return status
 
     def token_usage(self) -> list[dict]:
         return self.store.usage()

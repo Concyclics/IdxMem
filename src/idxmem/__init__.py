@@ -1,6 +1,8 @@
 """IdxMem's public interfaces."""
 
+from .graph import GraphBackendError, GraphDelta, GraphStore, GraphVersion, GraphView
 from .memory import IdxMem
+from .neo4j import Neo4jGraphStore
 from .providers import ByteCounter, HuggingFaceCounter, OpenAIChat, OpenAIEmbedding, OpenAIEndpoint
 from .types import (
     Answer, AppendResult, Description, Edge, EmbeddingModel, Event, Evidence, IndexConfig, LanguageModel,
@@ -9,7 +11,8 @@ from .types import (
 
 __all__ = [
     "Answer", "AppendResult", "ByteCounter", "Description", "Edge", "EmbeddingModel", "Event",
-    "Evidence", "HuggingFaceCounter", "IdxMem", "IndexConfig", "LanguageModel", "ModelResponse",
+    "Evidence", "GraphBackendError", "GraphDelta", "GraphStore", "GraphVersion", "GraphView",
+    "HuggingFaceCounter", "IdxMem", "IndexConfig", "LanguageModel", "ModelResponse", "Neo4jGraphStore",
     "Node", "OpenAIChat", "OpenAIEmbedding", "OpenAIEndpoint", "RefreshResult", "SearchConfig",
     "SearchResult", "TokenCounter", "TokenUsage", "Turn",
 ]

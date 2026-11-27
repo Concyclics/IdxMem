@@ -6,8 +6,10 @@ from datetime import date
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterable, Iterator
+from typing import Iterable, Iterator, Mapping
+from uuid import uuid4
 
+from .graph import GraphBackendError, GraphDelta, GraphVersion
 from .types import Description, Edge, Event, Node, TokenUsage, Turn
 
 
@@ -40,6 +42,10 @@ CREATE TABLE IF NOT EXISTS edges (
     PRIMARY KEY(source, target, relation)
 );
 CREATE INDEX IF NOT EXISTS edges_target ON edges(target);
+CREATE TABLE IF NOT EXISTS graph_publications (
+    sequence INTEGER PRIMARY KEY, stamp TEXT NOT NULL,
+    changed_nodes TEXT NOT NULL, edge_sources TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS usage (
     sequence INTEGER PRIMARY KEY, operation TEXT NOT NULL, model TEXT NOT NULL,
     input_tokens INTEGER, output_tokens INTEGER, cached_input_tokens INTEGER
@@ -55,7 +61,7 @@ def load_turn(row: sqlite3.Row) -> Turn:
     return Turn(row["id"], row["session_id"], row["speaker"], row["text"], row["timestamp"])
 
 
-def load_node(row: sqlite3.Row) -> Node:
+def load_node(row: sqlite3.Row | Mapping) -> Node:
     data = json.loads(row["description"])
     events = tuple(Event(e["description"], date.fromisoformat(e["start"]), date.fromisoformat(e["end"]))
                    for e in data["events"])
@@ -79,6 +85,9 @@ class Store:
             stored = db.execute("SELECT value FROM metadata WHERE key='index_identity'").fetchone()[0]
             if stored != key:
                 raise ValueError("Index settings, writer, embedding model or tokenizer differ from this database")
+            db.execute("INSERT OR IGNORE INTO metadata VALUES ('graph_bank', ?)", (uuid4().hex,))
+            db.execute("INSERT OR IGNORE INTO graph_publications VALUES (0, ?, '[]', '[]')", (uuid4().hex,))
+            self.graph_bank = db.execute("SELECT value FROM metadata WHERE key='graph_bank'").fetchone()[0]
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -129,12 +138,23 @@ class Store:
                        ((e.source, e.target, e.relation, e.weight, e.reason) for e in edges))
 
     @staticmethod
-    def edges(db: sqlite3.Connection, limit: int) -> list[Edge]:
-        rows = db.execute("""
+    def edges(db: sqlite3.Connection, limit: int, sources: set[str] | None = None) -> list[Edge]:
+        if sources == set():
+            return []
+        filters = ("", "")
+        params = (limit,)
+        if sources is not None:
+            filters = ("WHERE source IN (SELECT value FROM json_each(?))",
+                       "WHERE target IN (SELECT value FROM json_each(?))")
+            selected = wire(sorted(sources))
+            params = (selected, selected, limit)
+        rows = db.execute(f"""
             WITH directions AS (
                 SELECT source, target, relation, weight, reason FROM edges
+                {filters[0]}
                 UNION ALL
                 SELECT target, source, relation, weight, reason FROM edges
+                {filters[1]}
             ), ranked AS (
                 SELECT *, ROW_NUMBER() OVER (
                     PARTITION BY source, relation ORDER BY weight DESC, target
@@ -142,8 +162,52 @@ class Store:
             )
             SELECT source, target, relation, weight, reason FROM ranked
             WHERE position<=? ORDER BY source,relation,position
-        """, (limit,))
+        """, params)
         return [Edge(*row) for row in rows]
+
+    @staticmethod
+    def graph_version(db: sqlite3.Connection) -> GraphVersion:
+        row = db.execute("SELECT sequence,stamp FROM graph_publications ORDER BY sequence DESC LIMIT 1").fetchone()
+        return GraphVersion(*row)
+
+    @staticmethod
+    def edge_sources(db: sqlite3.Connection, session_id: str) -> set[str]:
+        rows = db.execute("""
+            SELECT e.source, e.target FROM nodes n JOIN edges e ON e.source=n.id WHERE n.session_id=?
+            UNION ALL
+            SELECT e.source, e.target FROM nodes n JOIN edges e ON e.target=n.id WHERE n.session_id=?
+        """, (session_id, session_id))
+        return {uid for row in rows for uid in row}
+
+    @staticmethod
+    def publish_graph(db: sqlite3.Connection, changed_nodes: set[str], edge_sources: set[str]) -> None:
+        db.execute("INSERT INTO graph_publications(stamp,changed_nodes,edge_sources) VALUES (?,?,?)",
+                   (uuid4().hex, wire(sorted(changed_nodes)), wire(sorted(edge_sources))))
+
+    def graph_delta(self, previous: GraphVersion | None, edge_limit: int) -> tuple[GraphVersion, GraphDelta]:
+        with self.transaction() as db:
+            current = self.graph_version(db)
+            if previous is None:
+                nodes = self.nodes(db)
+                edges = self.edges(db, edge_limit)
+                return current, GraphDelta(tuple(nodes.values()), (), tuple(nodes), tuple(edges))
+            stamp = db.execute("SELECT stamp FROM graph_publications WHERE sequence=?", (previous.sequence,)).fetchone()
+            if stamp is None or stamp[0] != previous.stamp:
+                raise GraphBackendError("The remote graph belongs to a different history of this SQLite database")
+            if previous == current:
+                return current, GraphDelta((), (), (), ())
+            diffs = db.execute("SELECT changed_nodes,edge_sources FROM graph_publications WHERE sequence>? "
+                               "ORDER BY sequence", (previous.sequence,))
+            changed, sources = set(), set()
+            for row in diffs:
+                changed.update(json.loads(row["changed_nodes"]))
+                sources.update(json.loads(row["edge_sources"]))
+            rows = db.execute("SELECT * FROM nodes WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+                              (wire(sorted(changed)),))
+            nodes = {row["id"]: load_node(row) for row in rows}
+            edges = self.edges(db, edge_limit, sources)
+            return current, GraphDelta(tuple(nodes.values()), tuple(sorted(changed - nodes.keys())),
+                                       tuple(sorted(sources)), tuple(edges))
 
     def record_usage(self, operation: str, model: str, usage: TokenUsage | None) -> None:
         counts = ((usage.input_tokens, usage.output_tokens, usage.cached_input_tokens)

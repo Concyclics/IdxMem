@@ -10,7 +10,9 @@ import sys
 import time
 
 from .demo import example
+from .graph import GraphBackendError
 from .memory import IdxMem
+from .neo4j import Neo4jGraphStore
 from .providers import ByteCounter, HuggingFaceCounter, OpenAIChat, OpenAIEmbedding, OpenAIEndpoint
 from .types import IndexConfig, SearchConfig, Turn
 
@@ -57,7 +59,25 @@ def configure(args) -> tuple[IdxMem, SearchConfig]:
                         os.environ.get("IDXMEM_READER_MODEL", writer_model), options=options.get("reader_options"))
     tokenizer = os.environ.get("IDXMEM_TOKENIZER")
     counter = HuggingFaceCounter(tokenizer) if tokenizer else ByteCounter()
-    return IdxMem(args.db, embedder=embed, writer=writer, reader=reader, counter=counter, index=index), search
+    neo4j_uri = os.environ.get("IDXMEM_NEO4J_URI")
+    graph = (Neo4jGraphStore(neo4j_uri, username=os.environ.get("IDXMEM_NEO4J_USER", "neo4j"),
+                            password=os.environ.get("IDXMEM_NEO4J_PASSWORD"),
+                            database=os.environ.get("IDXMEM_NEO4J_DATABASE", "neo4j")) if neo4j_uri else None)
+    try:
+        return IdxMem(args.db, embedder=embed, writer=writer, reader=reader, counter=counter,
+                      index=index, graph_store=graph), search
+    except Exception:
+        if graph is not None:
+            graph.close()
+        raise
+
+
+def sync_when_configured(memory: IdxMem) -> None:
+    if memory.graph_store is not None:
+        try:
+            memory.sync_graph()
+        except GraphBackendError as error:
+            print(f"idxmem: {error}", file=sys.stderr)
 
 
 def build(memory: IdxMem, args) -> None:
@@ -70,9 +90,11 @@ def build(memory: IdxMem, args) -> None:
                     dump(asdict(memory.refresh(session)))
                 except (RuntimeError, ValueError) as error:
                     dump({"session_id": session, "error": str(error)}, file=sys.stderr)
+            sync_when_configured(memory)
             time.sleep(args.interval)
     else:
         results = [memory.refresh(args.session)] if args.session else memory.refresh_pending()
+        sync_when_configured(memory)
         dump([asdict(result) for result in results])
 
 
@@ -143,8 +165,10 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--max-answer-tokens", type=int, default=512)
     commands.add_parser("status")
     commands.add_parser("graph")
+    commands.add_parser("sync-graph", help="Publish the committed index to the configured graph backend")
     commands.add_parser("demo")
     args = parser.parse_args(argv)
+    memory = None
     try:
         if args.action == "demo":
             dump(example())
@@ -162,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
             dump(evaluate(memory, settings, args))
         elif args.action == "status":
             dump({**memory.status(), "llm_usage": memory.token_usage()})
+        elif args.action == "sync-graph":
+            dump(asdict(memory.sync_graph()))
         else:
             nodes, edges = memory.graph()
             dump({"nodes": [{k: v for k, v in asdict(node).items() if k != "vector"} for node in nodes],
@@ -171,4 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     except (KeyError, TypeError, ValueError, RuntimeError, OSError) as error:
         print(f"idxmem: {error}", file=sys.stderr)
         return 1
+    finally:
+        if memory is not None and isinstance(memory.graph_store, Neo4jGraphStore):
+            memory.graph_store.close()
     return 0
