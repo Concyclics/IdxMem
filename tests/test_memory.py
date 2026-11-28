@@ -9,12 +9,34 @@ from unittest import TestCase
 
 from idxmem import ByteCounter, IdxMem, IndexConfig, ModelResponse, SearchConfig, TokenUsage, Turn
 from idxmem.demo import DemoEmbedding, DemoWriter
+from idxmem.index import link_sessions, relation_candidates
+from idxmem.types import Description, Edge, Node
 
 
 class Writer(DemoWriter):
     def complete(self, messages, *, max_tokens, json_mode=False):
         reply = super().complete(messages, max_tokens=max_tokens, json_mode=json_mode)
         return replace(reply, usage=TokenUsage(21, 9, 2))
+
+
+class LinkingTests(TestCase):
+    def test_beam_keeps_exact_threshold_and_tie_order_across_batches(self):
+        threshold = 2.0 ** -55
+        left_vector = (.5, .5, .5)
+        right_vector = (1.0, 2.0 ** -54, -1.0)
+        description = Description("Scene")
+        children = [Node(uid, "left", 0, description, (), (), left_vector) for uid in ("z", "a")]
+        peers = [Node(f"peer-{i:03}", "right", 0, description, (), (), right_vector)
+                 for i in reversed(range(66))]
+        left = Node("left", "left", 1, description, (), tuple(n.id for n in children), (0.,) * 3)
+        right = Node("right", "right", 1, description, (), tuple(n.id for n in peers), (0.,) * 3)
+        nodes = {n.id: n for n in [left, right, *children, *peers]}
+
+        config = IndexConfig(edge_beam=1, semantic_threshold=threshold)
+        expected = [Edge("a", "peer-000", "semantic", threshold, "Similar scene descriptions")]
+
+        self.assertEqual(relation_candidates(children[1], peers[-1], config), (threshold, expected))
+        self.assertEqual(link_sessions(left, right, nodes, config), expected)
 
 
 class MemoryTests(TestCase):

@@ -9,7 +9,7 @@ description = "An append-only conversation store with a hierarchical graph index
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}
-dependencies = []
+dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
 tokenizer = ["tokenizers>=0.20,<1"]

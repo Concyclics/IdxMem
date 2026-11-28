@@ -4,11 +4,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import date
 from hashlib import sha256
+from heapq import nsmallest
 import json
 from math import fsum, isfinite, sqrt
 import re
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 from unicodedata import normalize
+
+import numpy as np
 
 from .storage import wire
 from .types import Description, Edge, EmbeddingModel, Event, IndexConfig, Node, TokenCounter, Turn
@@ -178,49 +181,111 @@ def nearest_events(left: tuple[Event, ...], right: tuple[Event, ...]):
 
 
 def relation_candidates(a: Node, b: Node, config: IndexConfig) -> tuple[float, list[Edge]]:
-    shared = set(map(terms, a.description.entities)) & set(map(terms, b.description.entities))
     semantic = cosine(a.vector, b.vector)
-    topics = set(map(terms, a.description.topics)) & set(map(terms, b.description.topics))
+    shared = frozenset(map(terms, a.description.entities)) & frozenset(map(terms, b.description.entities))
     temporal = nearest_events(a.description.events, b.description.events)
-    source, target = sorted((a.id, b.id))
-    edges = []
-    if shared:
-        labels = ", ".join(" ".join(key) for key in sorted(shared)[:8])
-        edges.append(Edge(source, target, "entity", min(1.0, .76 + .04 * len(shared)), labels))
-    if semantic >= config.semantic_threshold and semantic > 0:
-        label = "Similar scene descriptions"
-        if topics:
-            label = ", ".join(" ".join(key) for key in sorted(topics)[:8])
-        edges.append(Edge(source, target, "semantic", semantic, label))
-    if temporal is not None and temporal[0] <= config.temporal_days:
-        gap, first, second = temporal
-        details = f"{first.start}/{first.end} and {second.start}/{second.end}"
-        edges.append(Edge(source, target, "temporal", 1 - gap / (config.temporal_days + 1), details))
-    confidence = max((edge.weight for edge in edges), default=max(0.0, semantic) * .5)
-    return confidence, edges
+    pair = _LinkCandidate(a, b, shared, semantic, temporal, config)
+    return pair.priority, list(pair.edges())
+
+
+class _LinkCandidate:
+    __slots__ = ("left", "right", "shared", "semantic", "temporal", "entity_weight", "priority")
+
+    def __init__(self, a: Node, b: Node, shared: frozenset[tuple[str, ...]], semantic: float,
+                 temporal: tuple[int, Event, Event] | None, config: IndexConfig):
+        self.left, self.right = a, b
+        self.shared = shared
+        self.semantic = semantic if semantic >= config.semantic_threshold and semantic > 0 else None
+        self.temporal = None
+        if temporal is not None and temporal[0] <= config.temporal_days:
+            gap, first, second = temporal
+            self.temporal = (1 - gap / (config.temporal_days + 1), first, second)
+        self.entity_weight = min(1.0, .76 + .04 * len(shared)) if shared else None
+        weights = (self.entity_weight, self.semantic, self.temporal[0] if self.temporal is not None else None)
+        self.priority = max((weight for weight in weights if weight is not None), default=max(0.0, semantic) * .5)
+
+    @property
+    def rank_key(self) -> tuple[float, str, str]:
+        return -self.priority, self.left.id, self.right.id
+
+    def edges(self) -> Iterator[Edge]:
+        a, b = self.left, self.right
+        source, target = sorted((a.id, b.id))
+        if self.entity_weight is not None:
+            labels = ", ".join(" ".join(key) for key in sorted(self.shared)[:8])
+            yield Edge(source, target, "entity", self.entity_weight, labels)
+        if self.semantic is not None:
+            topics = set(map(terms, a.description.topics)) & set(map(terms, b.description.topics))
+            label = ", ".join(" ".join(key) for key in sorted(topics)[:8]) if topics else "Similar scene descriptions"
+            yield Edge(source, target, "semantic", self.semantic, label)
+        if self.temporal is not None:
+            weight, first, second = self.temporal
+            details = f"{first.start}/{first.end} and {second.start}/{second.end}"
+            yield Edge(source, target, "temporal", weight, details)
+
+
+# Limit temporary vector storage even when a wide tree produces a large frontier.
+_LINK_VECTOR_BATCH = 128
+
+
+class SessionLinker:
+    """Reuse node features across all cross-session links in one refresh."""
+
+    def __init__(self, nodes: dict[str, Node], config: IndexConfig):
+        self.nodes, self.config = nodes, config
+        self.vectors: dict[str, np.ndarray] = {}
+        self.entities: dict[str, frozenset[tuple[str, ...]]] = {}
+
+    def _vector(self, node: Node) -> np.ndarray:
+        if node.id not in self.vectors:
+            self.vectors[node.id] = np.asarray(node.vector, dtype=np.float64)
+        return self.vectors[node.id]
+
+    def _entities(self, node: Node) -> frozenset[tuple[str, ...]]:
+        if node.id not in self.entities:
+            self.entities[node.id] = frozenset(map(terms, node.description.entities))
+        return self.entities[node.id]
+
+    def _score(self, pairs: list[tuple[Node, Node]]) -> Iterator[_LinkCandidate]:
+        for start in range(0, len(pairs), _LINK_VECTOR_BATCH):
+            batch = pairs[start:start + _LINK_VECTOR_BATCH]
+            left = np.stack([self._vector(a) for a, _ in batch])
+            right = np.stack([self._vector(b) for _, b in batch])
+            if left.shape != right.shape:
+                raise ValueError("Cannot link nodes with different embedding dimensions")
+            np.multiply(left, right, out=left)
+            # Keep the scalar summation so threshold decisions, beam ties and persisted
+            # weights agree exactly with cosine(), including near-float-boundary scores.
+            for (a, b), products in zip(batch, left.tolist(), strict=True):
+                semantic = max(-1.0, min(1.0, fsum(products)))
+                shared = self._entities(a) & self._entities(b)
+                temporal = nearest_events(a.description.events, b.description.events)
+                yield _LinkCandidate(a, b, shared, semantic, temporal, self.config)
+
+    def link(self, left: Node, right: Node) -> list[Edge]:
+        """Rank each level for this session pair before descending selected branches."""
+        result, visited = [], set()
+        frontier = [(left, right)]
+        while frontier:
+            unseen = []
+            for a, b in frontier:
+                pair = (a.id, b.id)
+                if pair not in visited:
+                    visited.add(pair)
+                    unseen.append((a, b))
+            selected = nsmallest(self.config.edge_beam, self._score(unseen), key=lambda candidate: candidate.rank_key)
+            frontier = []
+            for candidate in selected:
+                result.extend(candidate.edges())
+                a, b = candidate.left, candidate.right
+                next_a = a.children if a.children and a.level >= b.level else (a.id,)
+                next_b = b.children if b.children and b.level >= a.level else (b.id,)
+                if next_a != (a.id,) or next_b != (b.id,):
+                    frontier.extend((self.nodes[child_a], self.nodes[child_b]) for child_a in next_a for child_b in next_b)
+        return result
 
 
 def link_sessions(
     left: Node, right: Node, nodes: dict[str, Node], config: IndexConfig,
 ) -> list[Edge]:
-    """Rank a bounded set of promising node pairs before descending their children."""
-    result, visited = [], set()
-    frontier = [(left, right)]
-    while frontier:
-        ranked = []
-        for a, b in frontier:
-            pair = (a.id, b.id)
-            if pair in visited:
-                continue
-            visited.add(pair)
-            priority, edges = relation_candidates(a, b, config)
-            ranked.append((priority, a, b, edges))
-        ranked.sort(key=lambda item: (-item[0], item[1].id, item[2].id))
-        frontier = []
-        for _, a, b, edges in ranked[:config.edge_beam]:
-            result.extend(edges)
-            next_a = a.children if a.children and a.level >= b.level else (a.id,)
-            next_b = b.children if b.children and b.level >= a.level else (b.id,)
-            if next_a != (a.id,) or next_b != (b.id,):
-                frontier.extend((nodes[child_a], nodes[child_b]) for child_a in next_a for child_b in next_b)
-    return result
+    return SessionLinker(nodes, config).link(left, right)

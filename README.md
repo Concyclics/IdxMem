@@ -4,7 +4,7 @@ IdxMem is a conversation memory system with an immutable turn log and a hierarch
 
 ## Quick start
 
-Python 3.11 or newer is required. The core package uses only the Python standard library.
+Python 3.11 or newer is required. NumPy is installed with the core package and is used for batched link scoring.
 
 ```bash
 python -m pip install .
@@ -87,7 +87,7 @@ Implement the `EmbeddingModel`, `LanguageModel`, and `TokenCounter` protocols to
 
 - **Append-only base layer.** SQLite commits each batch of turns and vectors atomically. Replaying a batch with identical IDs and content is idempotent. A conflicting use of an existing ID fails the append.
 - **Incremental hierarchy.** The index groups complete turns into contiguous scenes. Scene extraction and each aggregation layer can run concurrently. Unchanged subtrees keep their IDs and are reused. A worker publishes a new tree only if its source revision is still current.
-- **Typed links.** Entity overlap, scene similarity, and event-interval proximity use deterministic rules. Candidate pairs are ranked during top-down matching. Each node exposes a bounded number of outgoing links per relation type. Updating one session refreshes its incident links.
+- **Typed links.** Entity overlap, scene similarity, and event-interval proximity use deterministic rules. Each session pair has its own top-down beam. The linker scores vectors in batches, reuses node features across peer sessions, and materializes edges for the selected pairs. Each node exposes a bounded number of outgoing links per relation type. Updating one session refreshes its incident links.
 - **Budgeted retrieval.** Dense search seeds the graph. Hop, node, neighbor, and candidate limits bound expansion. The packer keeps whole original turns, protects top raw seeds, and can append cited summaries when they fit. Evidence items expose source IDs and traversal paths. `--raw-only` gives a flat dense retrieval baseline.
 - **Token accounting.** The evidence budget includes rendered headers and separators. Model usage records provider-reported input, output, and cached input tokens separately from that evidence count. Embedding calls and unknown LLM usage are outside the measured LLM total. `ask` makes one answering call.
 

@@ -7,7 +7,7 @@ import sqlite3
 from typing import Iterable, Sequence
 
 from .graph import GraphBackendError, GraphStore, GraphVersion, LocalGraph
-from .index import build_tree, link_sessions, parse_description, unit_vectors
+from .index import SessionLinker, build_tree, parse_description, unit_vectors
 from .retrieval import search
 from .storage import Store, load_turn, wire
 from .types import (Answer, AppendResult, Description, Edge, EmbeddingModel, IndexConfig, LanguageModel,
@@ -125,7 +125,8 @@ class IdxMem:
             peer_roots = list(peers)
             active = self.store.nodes(db)
             active.update(nodes)
-            edges = [edge for _, peer in peer_roots for edge in link_sessions(root, active[peer], active, self.index)]
+            linker = SessionLinker(active, self.index)
+            edges = [edge for _, peer in peer_roots for edge in linker.link(root, active[peer])]
             affected = self.store.edge_sources(db, session_id) | nodes.keys() | old.keys()
             affected.update(uid for edge in edges for uid in (edge.source, edge.target))
             # Preserve edges between sessions whose trees were not republished.
