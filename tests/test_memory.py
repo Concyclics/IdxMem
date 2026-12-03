@@ -91,7 +91,7 @@ class MemoryTests(TestCase):
             Turn("newer", "june", "user", "I want to book a Kyoto dinner venue for Project Atlas."),
         ])
         question = "Booking a Kyoto dinner venue for Project Atlas?"
-        cfg = SearchConfig(seed_k=1, budget=240, hops=1, relations=("entity",), max_candidates=2)
+        cfg = SearchConfig(strategy="graph", seed_k=1, budget=240, hops=1, relations=("entity",), max_candidates=2)
         self.assertEqual(mem.search(question, cfg).verbatim_source_ids, ("newer",))
         mem.refresh_pending()
         result = mem.search(question, cfg)

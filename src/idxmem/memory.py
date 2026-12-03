@@ -6,12 +6,15 @@ from pathlib import Path
 import sqlite3
 from typing import Iterable, Sequence
 
+import numpy as np
+
 from .graph import GraphBackendError, GraphStore, GraphVersion, LocalGraph
-from .index import SessionLinker, build_tree, parse_description, unit_vectors
+from .index import SessionLinker, build_tree, parse_description, parse_tagged, tag_request, unit_vectors
+from .hierarchy import facet_layer, hierarchical_search
 from .retrieval import search
 from .storage import Store, load_turn, wire
-from .types import (Answer, AppendResult, Description, Edge, EmbeddingModel, IndexConfig, LanguageModel,
-                    ModelResponse, Node, RefreshResult, SearchConfig, SearchResult, TokenCounter, Turn)
+from .types import (Answer, AppendResult, Description, Edge, EmbeddingModel, Fact, IndexConfig, LanguageModel,
+                    ModelResponse, Node, RefreshResult, SearchConfig, SearchResult, Statement, TokenCounter, Turn)
 
 
 READER = """Answer the question using the conversation evidence. Prioritize the
@@ -35,7 +38,7 @@ class IdxMem:
         persisted_config = asdict(self.index)
         del persisted_config["workers"]
         self.store = Store(path, {
-            "schema": 1,
+            "schema": 2,
             "settings": persisted_config,
             "embedding": embedder.identity,
             "writer": writer.identity,
@@ -92,12 +95,22 @@ class IdxMem:
         self.store.record_usage(operation, model.identity, response.usage)
         return response
 
-    def _generate(self, operation: str, prompt: str, material: str) -> Description:
+    def _generate(self, operation: str, prompt: str, material: str, sources: Sequence[str] | None = None) -> Description:
         response = self._complete(self.writer, operation, [
             {"role": "system", "content": prompt},
             {"role": "user", "content": material},
-        ], self.index.summary_tokens, json_mode=True)
-        return parse_description(response.text)
+        ], self.index.summary_tokens + self.index.statement_tokens * len(sources or ()), json_mode=True)
+        return parse_description(response.text, sources)
+
+    def _tag(self, statements: Sequence[Statement]) -> tuple[Fact, ...]:
+        """Build-time typed facts for one leaf's statements, in calls of at most fact_batch statements."""
+        facts: list[Fact] = []
+        step = self.index.fact_batch
+        for offset in range(0, len(statements), step):
+            batch = statements[offset:offset + step]
+            response = self._complete(self.writer, "facts", tag_request(batch), self.index.fact_tokens, json_mode=True)
+            facts.extend(parse_tagged(response.text, offset, len(batch)))
+        return tuple(facts)
 
     def refresh(self, session_id: str) -> RefreshResult:
         """Build one session from a consistent snapshot and publish it if still current."""
@@ -112,7 +125,8 @@ class IdxMem:
                 "SELECT id,session_id,speaker,text,timestamp FROM turns WHERE session_id=? ORDER BY sequence", (session_id,))]
             old = self.store.nodes(db, session_id)
 
-        root, nodes = build_tree(session_id, turns, old, self.index, self.counter, self.embedder, self._generate)
+        root, nodes = build_tree(session_id, turns, old, self.index, self.counter, self.embedder, self._generate,
+                                 self._tag if self.index.facts else None)
         new_ids, reused = nodes.keys() - old.keys(), nodes.keys() & old.keys()
         with self.store.transaction(write=True) as db:
             current, indexed = db.execute("SELECT revision,indexed_revision FROM sessions WHERE id=?", (session_id,)).fetchone()
@@ -137,7 +151,33 @@ class IdxMem:
             self.store.save_edges(db, edges)
             db.execute("UPDATE sessions SET indexed_revision=?, root=? WHERE id=?", (revision, root.id, session_id))
             self.store.publish_graph(db, old.keys() ^ nodes.keys(), affected)
+        if self.index.facts:
+            self._cache_facets()
         return RefreshResult(session_id, revision, True, len(new_ids), len(reused))
+
+    def _vectors(self, texts: Sequence[str], *, store: bool) -> np.ndarray:
+        """Embeddings of short index texts (relation names, facet keys), cached in SQLite; no LLM call."""
+        texts = list(texts)
+        with self.store.transaction() as db:
+            known = self.store.text_vectors(db, self.embedder.identity, texts)
+        missing = [t for t in dict.fromkeys(texts) if t not in known]
+        if missing:
+            fresh = dict(zip(missing, unit_vectors(self.embedder, missing), strict=True))
+            known.update(fresh)
+            if store:
+                with self.store.transaction(write=True) as db:
+                    self.store.save_text_vectors(db, self.embedder.identity, fresh)
+        return np.asarray([known[t] for t in texts], dtype=float)
+
+    def _cache_facets(self) -> None:
+        """Embed the relation names and facet keys of the current facts at build time, so queries only read them."""
+        with self.store.transaction() as db:
+            nodes = self.store.nodes(db)
+            refs = {t for t in (row[0] for row in db.execute("SELECT id FROM turns"))}
+        leaves = [node for node in nodes.values() if not node.children]
+        position = {ref: i for i, ref in enumerate(sorted(refs))}
+        for theta in sorted({SearchConfig().facet_theta}):
+            facet_layer(leaves, position, theta, lambda texts: self._vectors(texts, store=True))
 
     def pending_sessions(self, *, limit: int | None = None) -> tuple[str, ...]:
         if limit is not None and (type(limit) is not int or limit < 0):
@@ -171,6 +211,12 @@ class IdxMem:
             self.store.check_dimensions(db, len(vector))
             records = [(load_turn(r), tuple(json.loads(r["vector"]))) for r in
                        db.execute("SELECT id,session_id,speaker,text,timestamp,vector FROM turns ORDER BY sequence")]
+            if config.strategy == "hierarchical":
+                nodes = self.store.nodes(db)
+        if config.strategy == "hierarchical":
+            return hierarchical_search(question, vector, records, nodes, config, self.counter,
+                                       lambda texts: self._vectors(texts, store=False))
+        with self.store.transaction() as db:
             if not records or not config.hops or not config.graph_weight:
                 return search(question, vector, records, None, config, self.counter)
             if self.graph_store is not None:

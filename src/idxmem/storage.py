@@ -6,11 +6,11 @@ from datetime import date
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterable, Iterator, Mapping
+from typing import Iterable, Iterator, Mapping, Sequence
 from uuid import uuid4
 
 from .graph import GraphBackendError, GraphDelta, GraphVersion
-from .types import Description, Edge, Event, Node, TokenUsage, Turn
+from .types import Description, Edge, Event, Fact, Node, Statement, TokenUsage, Turn
 
 
 SCHEMA = """
@@ -32,7 +32,7 @@ BEGIN SELECT RAISE(ABORT, 'turns are immutable'); END;
 CREATE TABLE IF NOT EXISTS nodes (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
     level INTEGER NOT NULL, description TEXT NOT NULL, source_ids TEXT NOT NULL,
-    children TEXT NOT NULL, vector TEXT NOT NULL
+    children TEXT NOT NULL, vector TEXT NOT NULL, statement_vectors TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS nodes_session ON nodes(session_id);
 CREATE TABLE IF NOT EXISTS edges (
@@ -45,6 +45,9 @@ CREATE INDEX IF NOT EXISTS edges_target ON edges(target);
 CREATE TABLE IF NOT EXISTS graph_publications (
     sequence INTEGER PRIMARY KEY, stamp TEXT NOT NULL,
     changed_nodes TEXT NOT NULL, edge_sources TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS text_vectors (
+    model TEXT NOT NULL, text TEXT NOT NULL, vector TEXT NOT NULL, PRIMARY KEY(model, text)
 );
 CREATE TABLE IF NOT EXISTS usage (
     sequence INTEGER PRIMARY KEY, operation TEXT NOT NULL, model TEXT NOT NULL,
@@ -65,9 +68,15 @@ def load_node(row: sqlite3.Row | Mapping) -> Node:
     data = json.loads(row["description"])
     events = tuple(Event(e["description"], date.fromisoformat(e["start"]), date.fromisoformat(e["end"]))
                    for e in data["events"])
-    description = Description(data["summary"], tuple(data["entities"]), tuple(data["topics"]), events)
+    statements = tuple(Statement(s["turn_id"], s["text"]) for s in data.get("statements", ()))
+    facts = tuple(Fact(f["statement"], f["subject"], f["relation"], f["object"], f.get("time", ""))
+                  for f in data.get("facts", ()))
+    description = Description(data["summary"], tuple(data["entities"]), tuple(data["topics"]), events,
+                              statements, facts)
+    keys = row.keys() if hasattr(row, "keys") else ()
+    extra = json.loads(row["statement_vectors"]) if "statement_vectors" in keys else []
     return Node(row["id"], row["session_id"], row["level"], description, tuple(json.loads(row["source_ids"])),
-                tuple(json.loads(row["children"])), tuple(json.loads(row["vector"])))
+                tuple(json.loads(row["children"])), tuple(json.loads(row["vector"])), tuple(map(tuple, extra)))
 
 
 class Store:
@@ -127,9 +136,9 @@ class Store:
     @staticmethod
     def save_nodes(db: sqlite3.Connection, nodes: Iterable[Node]) -> None:
         db.executemany(
-            "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             ((n.id, n.session_id, n.level, wire(asdict(n.description)), wire(n.source_ids),
-              wire(n.children), wire(n.vector)) for n in nodes),
+              wire(n.children), wire(n.vector), wire(n.statement_vectors)) for n in nodes),
         )
 
     @staticmethod
@@ -208,6 +217,17 @@ class Store:
             edges = self.edges(db, edge_limit, sources)
             return current, GraphDelta(tuple(nodes.values()), tuple(sorted(changed - nodes.keys())),
                                        tuple(sorted(sources)), tuple(edges))
+
+    @staticmethod
+    def text_vectors(db: sqlite3.Connection, model: str, texts: Iterable[str]) -> dict[str, tuple[float, ...]]:
+        rows = db.execute("SELECT text, vector FROM text_vectors WHERE model=? AND text IN "
+                          "(SELECT value FROM json_each(?))", (model, wire(sorted(set(texts)))))
+        return {row["text"]: tuple(json.loads(row["vector"])) for row in rows}
+
+    @staticmethod
+    def save_text_vectors(db: sqlite3.Connection, model: str, vectors: Mapping[str, Sequence[float]]) -> None:
+        db.executemany("INSERT OR IGNORE INTO text_vectors VALUES (?, ?, ?)",
+                       ((model, text, wire(list(v))) for text, v in vectors.items()))
 
     def record_usage(self, operation: str, model: str, usage: TokenUsage | None) -> None:
         counts = ((usage.input_tokens, usage.output_tokens, usage.cached_input_tokens)

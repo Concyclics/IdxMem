@@ -41,11 +41,30 @@ class Event:
 
 
 @dataclass(frozen=True, slots=True)
+class Statement:
+    """One build-time statement about one raw turn, written by the leaf writer (a compact, self-contained claim)."""
+    turn_id: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class Fact:
+    """A typed fact (subject | relation | object | time) tagged from one leaf statement at build time."""
+    statement: int
+    subject: str
+    relation: str
+    object: str
+    time: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class Description:
     summary: str
     entities: tuple[str, ...] = ()
     topics: tuple[str, ...] = ()
     events: tuple[Event, ...] = ()
+    statements: tuple[Statement, ...] = ()
+    facts: tuple[Fact, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +76,7 @@ class Node:
     source_ids: tuple[str, ...]
     children: tuple[str, ...]
     vector: tuple[float, ...]
+    statement_vectors: tuple[tuple[float, ...], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,19 +143,46 @@ class IndexConfig:
     links_per_type: int = 8
     semantic_threshold: float = 0.68
     temporal_days: int = 30
+    statement_tokens: int = 96
+    facts: bool = False
+    fact_batch: int = 25
+    fact_tokens: int = 4096
 
     def __post_init__(self) -> None:
         integer_options = (self.scene_turns, self.scene_tokens, self.fan_in, self.summary_tokens,
-                           self.workers, self.edge_beam, self.links_per_type, self.temporal_days)
+                           self.workers, self.edge_beam, self.links_per_type, self.temporal_days,
+                           self.statement_tokens, self.fact_batch, self.fact_tokens)
         if any(type(n) is not int or n < 1 for n in integer_options) or self.fan_in < 2:
             raise ValueError("Index limits must be positive integers and fan-in must be at least two")
         if not 0 <= self.semantic_threshold <= 1:
             raise ValueError("Semantic threshold must be between zero and one")
 
 
+Strategy = Literal["hierarchical", "graph"]
+Organization = Literal["flat", "time", "rel", "rand"]
+
+
 @dataclass(frozen=True, slots=True)
 class SearchConfig:
+    """Query-time settings. The default strategy is the frozen hierarchical-key retrieval, which makes no LLM call;
+    "graph" is the earlier seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
     budget: int = 2048
+    strategy: Strategy = "hierarchical"
+    scene_weight: float = 0.35
+    session_weight: float = 0.1
+    lexical_weight: float = 0.1
+    statement_weight: float = 0.5
+    length_cost: float = 3.0
+    facets: bool = False
+    facet_weight: float = 0.5
+    facet_theta: float = 0.75
+    facet_gate: bool = True
+    compact_share: float = 0.5
+    compact_max_budget: int = 2048
+    organize: Organization = "flat"
+    conflicts: bool = False
+    instructions: int = 0
+    outline: float = 0.0
     seed_k: int = 32
     hops: int = 2
     max_nodes: int = 64
@@ -157,11 +204,17 @@ class SearchConfig:
             raise ValueError("Graph weight must be between zero and one")
         if len(set(self.relations)) != len(self.relations) or set(self.relations) - set(RELATIONS):
             raise ValueError("Relation types must be distinct, supported values")
+        if self.strategy not in ("hierarchical", "graph") or self.organize not in ("flat", "time", "rel", "rand"):
+            raise ValueError("Unknown search strategy or evidence organization")
+        if not 0 < self.compact_share <= 1 or not 0 <= self.outline < 1 or not 0 <= self.facet_theta <= 1:
+            raise ValueError("Compact share must be in (0, 1]; outline share and facet threshold in [0, 1)")
+        if type(self.instructions) is not int or self.instructions < 0 or self.compact_max_budget < 0:
+            raise ValueError("Instruction count and compact budget limit must be nonnegative integers")
 
 
 @dataclass(frozen=True, slots=True)
 class Evidence:
-    kind: Literal["turn", "summary"]
+    kind: Literal["turn", "summary", "statements", "annotation"]
     id: str
     source_ids: tuple[str, ...]
     text: str

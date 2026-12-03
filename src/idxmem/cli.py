@@ -41,7 +41,7 @@ def configure(args) -> tuple[IdxMem, SearchConfig]:
     if getattr(args, "budget", None) is not None:
         search = replace(search, budget=args.budget)
     if getattr(args, "raw_only", False):
-        search = replace(search, hops=0)
+        search = replace(search, strategy="graph", hops=0)
 
     base = os.environ.get("IDXMEM_API_BASE_URL", "http://127.0.0.1:8000/v1")
     key = os.environ.get("IDXMEM_API_KEY")
@@ -190,7 +190,8 @@ def main(argv: list[str] | None = None) -> int:
             dump(asdict(memory.sync_graph()))
         else:
             nodes, edges = memory.graph()
-            dump({"nodes": [{k: v for k, v in asdict(node).items() if k != "vector"} for node in nodes],
+            dump({"nodes": [{k: v for k, v in asdict(node).items() if k not in ("vector", "statement_vectors")}
+                            for node in nodes],
                   "edges": [asdict(edge) for edge in edges]})
     except KeyboardInterrupt:
         return 130

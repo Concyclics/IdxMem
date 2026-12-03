@@ -10,7 +10,7 @@ from idxmem.demo import DemoEmbedding, DemoWriter
 
 
 QUESTION = "Booking a Kyoto dinner venue for Project Atlas?"
-SEARCH = SearchConfig(budget=1600, seed_k=1, hops=3, relations=("entity",))
+SEARCH = SearchConfig(strategy="graph", budget=1600, seed_k=1, hops=3, relations=("entity",))
 TURNS = [
     Turn("older", "may", "user", "Project Atlas has a strict shellfish allergy constraint."),
     Turn("newer", "june", "user", "I want to book a Kyoto dinner venue for Project Atlas."),

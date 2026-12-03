@@ -47,7 +47,7 @@ def example() -> dict:
             Turn("t2", "june", "user", "I want to book a Kyoto dinner venue for Project Atlas.", "2026-06-02"),
         ])
         question = "Booking a Kyoto dinner venue for Project Atlas?"
-        config = SearchConfig(budget=350, seed_k=1)
+        config = SearchConfig(strategy="graph", budget=350, seed_k=1)
         before = memory.search(question, config)
         memory.refresh_pending()
         after = memory.search(question, config)
