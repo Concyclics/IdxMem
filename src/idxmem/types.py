@@ -164,8 +164,11 @@ Organization = Literal["flat", "time", "rel", "rand"]
 
 @dataclass(frozen=True, slots=True)
 class SearchConfig:
-    """Query-time settings. The default strategy is the frozen hierarchical-key retrieval, which makes no LLM call;
-    "graph" is the earlier seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
+    """Query-time settings. The defaults are the frozen IdxMem configuration (dev-selected 2026-12-03): hierarchical-key
+    retrieval with the gated facet channel (used when the index has typed facts, see IndexConfig.facts), compact
+    statements up to 2,048 budget tokens, relation-grouped evidence, three pinned standing instructions and a session
+    outline (30% of the budget) for questions about order or overall progress. It makes no LLM call. "graph" is the
+    earlier seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
     budget: int = 2048
     strategy: Strategy = "hierarchical"
     scene_weight: float = 0.35
@@ -173,16 +176,16 @@ class SearchConfig:
     lexical_weight: float = 0.1
     statement_weight: float = 0.5
     length_cost: float = 3.0
-    facets: bool = False
+    facets: bool = True
     facet_weight: float = 0.5
     facet_theta: float = 0.75
     facet_gate: bool = True
     compact_share: float = 0.5
     compact_max_budget: int = 2048
-    organize: Organization = "flat"
+    organize: Organization = "rel"
     conflicts: bool = False
-    instructions: int = 0
-    outline: float = 0.0
+    instructions: int = 3
+    outline: float = 0.3
     seed_k: int = 32
     hops: int = 2
     max_nodes: int = 64

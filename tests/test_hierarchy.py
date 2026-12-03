@@ -168,3 +168,21 @@ class HierarchicalSearchTests(TestCase):
         result = mem.search("When does the ferry leave?", SearchConfig(budget=60))
         self.assertEqual(result.verbatim_source_ids, ("x",))
         self.assertEqual(mem.token_usage(), [])
+
+    def test_defaults_are_the_frozen_configuration(self):
+        c = SearchConfig()
+        self.assertEqual(
+            (c.strategy, c.scene_weight, c.session_weight, c.lexical_weight, c.statement_weight, c.length_cost,
+             c.facets, c.facet_weight, c.facet_theta, c.facet_gate, c.compact_share, c.compact_max_budget,
+             c.organize, c.conflicts, c.instructions, c.outline),
+            ("hierarchical", .35, .1, .1, .5, 3.0, True, .5, .75, True, .5, 2048, "rel", False, 3, .3))
+
+    def test_an_index_without_facts_searches_as_the_no_facet_variant(self):
+        mem = self.memory(StatementWriter(), IndexConfig(scene_turns=1))
+        mem.append([Turn(f"t{i}", f"s{i % 2}", "James", f"James walked the dog on day {i}.", f"2026-01-0{i + 1}")
+                    for i in range(6)])
+        mem.refresh_pending()
+        for budget in (60, 400):
+            on = mem.search("Where did James walk the dog?", SearchConfig(budget=budget))
+            off = mem.search("Where did James walk the dog?", SearchConfig(budget=budget, facets=False))
+            self.assertEqual(on.context, off.context)

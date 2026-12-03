@@ -95,6 +95,24 @@ Implement the `EmbeddingModel`, `LanguageModel`, and `TokenCounter` protocols to
 
 The bundled SQLite implementation uses exact dense search and local graph snapshots. Its runtime and storage costs depend on corpus size. Without a tokenizer file, the CLI budget uses UTF-8 bytes as a reproducible offline unit.
 
+## Frozen configuration
+
+The `SearchConfig()` defaults are the configuration frozen on development data on 2026-12-03, before any test run. One configuration serves every benchmark; only the compact-statement rule depends on the budget.
+
+| Setting | Value |
+|---|---|
+| Channel weights (turn, scene, session, BM25, statement) | 1, 0.35, 0.1, 0.1, 0.5 |
+| Length cost | 3 × turn tokens / budget |
+| Facet channel | weight 0.5, relation clusters at cosine 0.75, gated on a named subject |
+| Compact statements | lower-ranked turns beyond a 50% raw share, budgets ≤ 2,048 |
+| Organization | relation groups across sessions, then session groups, in time order |
+| Annotations | up to 3 standing user instructions; a session outline (30% of the budget) for questions about order or overall progress |
+
+There are two variants, and they differ only in what the index stores:
+
+- **Final-F.** Build with `IndexConfig(facts=True)`. The writer spends extra calls to tag typed facts, and search uses the gated facet channel and facet relation groups.
+- **Final-noF.** Build with the default `IndexConfig()`, which stores no facts. The same `SearchConfig()` then skips the facet layer and groups evidence by session.
+
 ## Evaluation and reproduction
 
 Use one database per memory bank. Input turns are JSON Lines with `id`, `session_id`, `speaker`, `text`, and optional `timestamp`. Evaluation questions use `id`, `question`, and an optional `evidence` array of gold turn IDs.
@@ -106,7 +124,7 @@ idxmem --db atlas.sqlite3 --config examples/vllm-qwen.json evaluate \
 
 The runner exports per-question verbatim sources, evidence Recall, complete coverage, latency, answer text, and actual query LLM tokens when available. Gold IDs are used only for evaluation. Re-run with `--raw-only` for the flat-search control. Apply the benchmark's official scorer to the exported answers for accuracy or rubric scores.
 
-`examples/vllm-qwen.json` records the model options and core traversal parameters for a Qwen/BGE experiment. The archived benchmark scores used additional dataset adapters and reader/packing settings. To report scores from this standalone package, rerun and record the dataset split, provider revisions, tokenizer, index settings, evidence budgets, and judge.
+`examples/vllm-qwen.json` records the model options for a Qwen/BGE setup and builds the Final-F index (typed facts on); search uses the frozen defaults. The archived benchmark scores used additional dataset adapters and reader/packing settings. To report scores from this standalone package, rerun and record the dataset split, provider revisions, tokenizer, index settings, evidence budgets, and judge.
 
 ## Development
 
