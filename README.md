@@ -108,10 +108,12 @@ The `SearchConfig()` defaults are the configuration frozen on development data o
 | Organization | relation groups across sessions, then session groups, in time order |
 | Annotations | up to 3 standing user instructions; a session outline (30% of the budget) for questions about order or overall progress |
 
-There are two variants, and they differ only in what the index stores:
+There are two frozen variants. The facet layer is a single switch, `IndexConfig.facts`, so they differ only in what the index stores:
 
-- **Final-F.** Build with `IndexConfig(facts=True)`. The writer spends extra calls to tag typed facts, and search uses the gated facet channel and facet relation groups.
-- **Final-noF.** Build with the default `IndexConfig()`, which stores no facts. The same `SearchConfig()` then skips the facet layer and groups evidence by session.
+- **Final-F.** Build with `IndexConfig(facts=True)`, or `"index": {"facts": true}` in a CLI config such as `examples/vllm-qwen.json`. The writer makes extra calls to tag typed facts (one call per 25 statements). Search then uses the gated facet channel and the cross-session relation groups.
+- **Final-noF.** Build with the default `IndexConfig()`, which stores no facts. The writer makes no extra calls. The same `SearchConfig()` skips the facet layer and groups the selected evidence by session, in time order. Everything else is identical, including the annotations.
+
+Search-time settings do not change between the variants. To search a Final-F index without the facet layer, pass `SearchConfig(facets=False)`.
 
 ## Evaluation and reproduction
 
