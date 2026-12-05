@@ -10,6 +10,11 @@ sessions; it is used only when the question names the subject of its closest fac
 below the raw share are given as their compact build-time statements, grouped per session. The selected evidence is
 then organized (rank order, time order, or relation groups) and may carry annotations (possibly conflicting
 statements, standing user instructions, a session outline for questions about order or overall progress).
+
+Packing (v2, `SearchConfig.refill`): the annotations are paid for before selection and the leftover budget is refilled.
+The selection budget is the largest one (to 8 tokens) at which the organized evidence plus annotations fits the budget
+without dropping an item. With refill off, selection uses the whole budget and the lowest-ranked items are dropped until
+the annotations fit (the 2026-12-03 packing, which can leave budget unused).
 """
 
 from collections import Counter, defaultdict
@@ -151,14 +156,20 @@ class Item:
 
 
 class Budget:
-    """Additive token accounting over blocks joined by blank lines (checked exactly on the final context)."""
+    """Token accounting over blocks joined by blank lines: a block costs its own tokens when it is the last one and the
+    tokens of the block plus the delimiter otherwise (checked exactly on the final context)."""
 
     def __init__(self, counter: TokenCounter):
         self.counter = counter
-        self.sep = counter.count("\n\n")
+        self.cache: dict[str, tuple[int, int]] = {}
+
+    def lengths(self, text: str) -> tuple[int, int]:
+        if text not in self.cache:
+            self.cache[text] = (self.counter.count(text), self.counter.count(text + "\n\n"))
+        return self.cache[text]
 
     def cost(self, text: str) -> int:
-        return self.counter.count(text)
+        return self.lengths(text)[0]
 
 
 def hierarchical_search(
@@ -213,7 +224,6 @@ def hierarchical_search(
     budget = Budget(counter)
     share = config.compact_share if config.budget <= config.compact_max_budget else 1.0
     indexed = {position[ref] for leaf in leaves for ref in leaf.source_ids if ref in position}
-    items = select(order, turns, rendered, tokens, compact, chrono, config.budget, share, budget, indexed)
 
     pinned = []
     if config.instructions:
@@ -227,11 +237,46 @@ def hierarchical_search(
         block = outline(nodes, turns, position, chrono, q, int(config.outline * config.budget), budget)
         if block:
             pinned.append(block)
-    conflicts = []
-    if config.conflicts:
-        conflicts = conflict_pairs(items, owner, texts, vectors, q)
-    groups = organize(items, config.organize, facets, q, conflicts, question)
-    return render(groups, pinned, turns, config.budget, budget, len(order))
+
+    def build(cap: int) -> tuple[SearchResult | None, int]:
+        items = select(order, turns, rendered, compact, chrono, cap, share, budget, indexed)
+        conflicts = conflict_pairs(items, owner, texts, vectors, q) if config.conflicts else []
+        groups = organize(items, config.organize, facets, q, conflicts, question)
+        return render(groups, pinned, turns, config.budget, budget, len(order))
+
+    result = refill(build, config.budget) if config.refill else build(config.budget)[0]
+    return result if result is not None else SearchResult((), "", 0, len(order), 0)
+
+
+def refill(build: Callable[[int], tuple[SearchResult | None, int]], cap: int, resolution: int = 8) -> SearchResult | None:
+    """Largest selection budget in [0, cap] (to `resolution` tokens) at which the organized evidence and the pinned
+    annotations fit `cap` without dropping an item; the search starts from cap minus the annotations' tokens, then
+    bisects. Returns the fullest no-drop result seen (the whole-budget result if none exists)."""
+    def evaluate(selection: int):
+        result, dropped = build(selection)
+        return None if result is None else (result, result.evidence_tokens, dropped == 0)
+
+    first = evaluate(0)
+    pinned = first[1] if first else 0
+    best = first[:2] if first and first[2] else None
+    low, high = 0, cap + 1
+    start = max(0, cap - pinned)
+    trial = evaluate(start)
+    if trial and trial[2]:
+        low = start
+        best = trial[:2] if best is None or trial[1] >= best[1] else best
+    else:
+        high = start
+    while high - low > resolution:
+        middle = (low + high) // 2
+        trial = evaluate(middle)
+        if trial and trial[2]:
+            low = middle
+            if best is None or trial[1] >= best[1]:
+                best = trial[:2]
+        else:
+            high = middle
+    return best[0] if best is not None else build(cap)[0]
 
 
 def time_keys(turns: Sequence[Turn]) -> list[tuple]:
@@ -242,29 +287,30 @@ def time_keys(turns: Sequence[Turn]) -> list[tuple]:
     return [(first[t.session_id], k) for k, t in enumerate(turns)]
 
 
-def select(order, turns, rendered, tokens, compact, chrono, cap, share, budget, indexed=None) -> list[Item]:
+def select(order, turns, rendered, compact, chrono, cap, share, budget, indexed=None) -> list[Item]:
     """Budgeted selection in rank order: whole raw turns while the raw part stays within share * cap, then the remaining
-    ranked turns as their statements, grouped into one condensed block per session. A turn that no published scene
-    covers yet (appended after the last refresh) has no statements and competes as a raw turn for the whole budget."""
+    ranked turns as their statements, grouped into one condensed block per session (the block must fit the cap). A
+    turn that no published scene covers yet (appended after the last refresh) has no statements and competes as a raw
+    turn for the whole budget."""
     items, used, blocks = [], 0, {}
     for r, i in enumerate(order):
         i = int(i)
+        t = turns[i]
+        bare, delimited = budget.lengths(rendered[i])
         limit = share * cap if indexed is None or i in indexed else cap
-        if used + tokens[i] <= limit:
-            items.append(Item(rendered[i], [i], r, turns[i].session_id, chrono[i], False))
-            used += tokens[i] + budget.sep
+        if used + bare <= limit:
+            items.append(Item(rendered[i], [i], r, t.session_id, chrono[i], False))
+            used += delimited
             continue
         if share >= 1 or i not in compact:
             continue
-        line = f"[{turns[i].id}] " + " ".join(compact[i])
-        t = turns[i]
-        head = f"[{t.session_id}" + (f" | {t.timestamp}" if t.timestamp else "") + "] (condensed)"
         block = blocks.get(t.session_id)
-        lines = (block.lines if block else []) + [line]
+        head = block.head if block else t.session_header() + " (condensed)"
+        lines = (block.lines if block else []) + [t.statement_line(compact[i])]
         text = head + "\n" + "\n".join("- " + x for x in lines)
-        old = budget.cost(block.text) + budget.sep if block else 0
-        new = budget.cost(text) + budget.sep
-        if used - old + new <= cap:
+        old = budget.lengths(block.text)[1] if block else 0
+        new_bare, new_delimited = budget.lengths(text)
+        if used - old + new_bare <= cap:
             if block is None:
                 block = Item("", [], r, t.session_id, chrono[i], True, head=head)
                 items.append(block)
@@ -272,7 +318,7 @@ def select(order, turns, rendered, tokens, compact, chrono, cap, share, budget, 
             block.lines, block.text = lines, text
             block.idx.append(i)
             block.time = min(block.time, chrono[i])
-            used += new - old
+            used += new_delimited - old
     return items
 
 
@@ -397,9 +443,11 @@ def organize(items: list[Item], mode: str, facets: Facets | None, q, conflicts, 
     return groups
 
 
-def render(groups, pinned, turns, cap, budget: Budget, candidates: int) -> SearchResult:
+def render(groups, pinned, turns, cap, budget: Budget, candidates: int) -> tuple[SearchResult | None, int]:
     """Render groups after the pinned annotations; annotations cost tokens, so the lowest-ranked item is dropped until
-    the exact context fits the budget."""
+    the exact context fits the budget. Returns the result (None if the annotations alone exceed the budget) and the
+    number of dropped items."""
+    dropped = 0
     while True:
         blocks, evidence = [], []
         for kind, text, refs in pinned:
@@ -427,7 +475,8 @@ def render(groups, pinned, turns, cap, budget: Budget, candidates: int) -> Searc
         members = [m for g in groups for m in g[0]]
         if size <= cap or not members:
             if size > cap:
-                return SearchResult((), "", 0, candidates, 0)
-            return SearchResult(tuple(evidence), context, size, candidates, 0)
+                return None, dropped
+            return SearchResult(tuple(evidence), context, size, candidates, 0), dropped
         worst = max(members, key=lambda x: x.rank)
         groups = [([m for m in g[0] if m is not worst], g[1]) for g in groups]
+        dropped += 1

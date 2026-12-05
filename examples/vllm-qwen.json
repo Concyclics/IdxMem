@@ -1,8 +1,7 @@
 {
   "index": {
     "scene_turns": 8,
-    "fan_in": 10,
-    "facts": true
+    "fan_in": 10
   },
   "search": {
     "strategy": "hierarchical"

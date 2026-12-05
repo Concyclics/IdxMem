@@ -28,6 +28,15 @@ class Turn:
         time = f" | {self.timestamp}" if self.timestamp else ""
         return f"[{self.id} | {self.session_id}{time}] {self.speaker}: {self.text}"
 
+    def session_header(self) -> str:
+        """Header of a condensed block that gives this turn's session as build-time statements."""
+        time = f" | {self.timestamp}" if self.timestamp else ""
+        return f"[{self.session_id}{time}]"
+
+    def statement_line(self, statements: Sequence[str]) -> str:
+        """One line of a condensed block: this turn's build-time statements."""
+        return f"[{self.id}] " + " ".join(statements)
+
 
 @dataclass(frozen=True, slots=True)
 class Event:
@@ -164,11 +173,12 @@ Organization = Literal["flat", "time", "rel", "rand"]
 
 @dataclass(frozen=True, slots=True)
 class SearchConfig:
-    """Query-time settings. The defaults are the frozen IdxMem configuration (dev-selected 2026-12-03): hierarchical-key
-    retrieval with the gated facet channel (used when the index has typed facts, see IndexConfig.facts), compact
-    statements up to 2,048 budget tokens, relation-grouped evidence, three pinned standing instructions and a session
-    outline (30% of the budget) for questions about order or overall progress. It makes no LLM call. "graph" is the
-    earlier seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
+    """Query-time settings. The defaults are the frozen IdxMem v2 configuration (dev-selected; v2 frozen 2026-12-05):
+    hierarchical-key retrieval, compact statements up to 2,048 budget tokens, session-grouped evidence, three pinned
+    standing instructions and a session outline (30% of the budget) for questions about order or overall progress, with
+    the pinned annotations paid for before selection so the leftover budget is refilled (`refill`). The gated facet
+    channel is used only when the index stores typed facts (IndexConfig(facts=True), off by default). It makes no LLM
+    call. "graph" is the seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
     budget: int = 2048
     strategy: Strategy = "hierarchical"
     scene_weight: float = 0.35
@@ -186,6 +196,7 @@ class SearchConfig:
     conflicts: bool = False
     instructions: int = 3
     outline: float = 0.3
+    refill: bool = True
     seed_k: int = 32
     hops: int = 2
     max_nodes: int = 64
@@ -213,6 +224,8 @@ class SearchConfig:
             raise ValueError("Compact share must be in (0, 1]; outline share and facet threshold in [0, 1)")
         if type(self.instructions) is not int or self.instructions < 0 or self.compact_max_budget < 0:
             raise ValueError("Instruction count and compact budget limit must be nonnegative integers")
+        if type(self.refill) is not bool:
+            raise ValueError("Refill must be a boolean")
 
 
 @dataclass(frozen=True, slots=True)

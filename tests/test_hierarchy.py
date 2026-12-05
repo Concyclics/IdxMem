@@ -174,8 +174,26 @@ class HierarchicalSearchTests(TestCase):
         self.assertEqual(
             (c.strategy, c.scene_weight, c.session_weight, c.lexical_weight, c.statement_weight, c.length_cost,
              c.facets, c.facet_weight, c.facet_theta, c.facet_gate, c.compact_share, c.compact_max_budget,
-             c.organize, c.conflicts, c.instructions, c.outline),
-            ("hierarchical", .35, .1, .1, .5, 3.0, True, .5, .75, True, .5, 2048, "rel", False, 3, .3))
+             c.organize, c.conflicts, c.instructions, c.outline, c.refill),
+            ("hierarchical", .35, .1, .1, .5, 3.0, True, .5, .75, True, .5, 2048, "rel", False, 3, .3, True))
+        self.assertFalse(IndexConfig().facts)
+
+    def test_refill_pays_for_annotations_before_selection(self):
+        statements = {"i": "The user requests that answers about the garden cite the season."}
+        mem = self.memory(StatementWriter(statements), IndexConfig(scene_turns=2))
+        mem.append([Turn("i", "s0", "user", "Always tell me the season when we talk about the garden.", "2026-01-01")]
+                   + [Turn(f"t{i}", f"s{1 + i % 4}", "user", f"Garden log {i}: " + "planted rows of beans " * (1 + i % 5),
+                           f"2026-0{2 + i % 4}-01") for i in range(16)])
+        mem.refresh_pending()
+        unused = {True: 0, False: 0}
+        for budget in range(150, 1200, 50):
+            for refill in (True, False):
+                result = mem.search("How did the garden evolve over time?", SearchConfig(budget=budget, refill=refill))
+                self.assertLessEqual(result.evidence_tokens, budget)
+                self.assertEqual(result.evidence_tokens, ByteCounter().count(result.context))
+                self.assertTrue(result.context.startswith("[Standing instructions"))
+                unused[refill] += budget - result.evidence_tokens
+        self.assertLess(unused[True], unused[False])
 
     def test_an_index_without_facts_searches_as_the_no_facet_variant(self):
         mem = self.memory(StatementWriter(), IndexConfig(scene_turns=1))
