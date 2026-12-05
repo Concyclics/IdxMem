@@ -89,31 +89,30 @@ Implement the `EmbeddingModel`, `LanguageModel`, and `TokenCounter` protocols to
 - **Incremental hierarchy.** The index groups complete turns into contiguous scenes. Scene extraction and each aggregation layer can run concurrently. Unchanged subtrees keep their IDs and are reused. A worker publishes a new tree only if its source revision is still current.
 - **Typed links.** Entity overlap, scene similarity, and event-interval proximity use deterministic rules. Each session pair has its own top-down beam. The linker scores vectors in batches, reuses node features across peer sessions, and materializes edges for the selected pairs. Each node exposes a bounded number of outgoing links per relation type. Updating one session refreshes its incident links.
 - **Per-turn statements and typed facts.** Each leaf scene description also carries one self-contained statement per turn, embedded at build time. With `IndexConfig(facts=True)`, the writer also tags each leaf's statements with typed facts (subject, relation, object, time) in calls of up to 25 statements. The relation names and facet keys are embedded when the session is published, so queries only read them.
-- **Hierarchical-key retrieval (default).** `SearchConfig(strategy="hierarchical")` scores every raw turn by fusing z-scored channels. These are the turn embedding, its leaf-scene summary, its session's best turn, BM25, and its own build-time statement, minus a length cost relative to the budget. The optional facet layer (`facets=True`) groups facts that share a subject and a relation cluster across sessions. It adds a question-to-facet channel only when the question names the subject of its closest facet. At budgets up to `compact_max_budget`, turns ranked below the raw share are given as their statements, grouped per session. The selected evidence can be organized by rank, time, or relation group. It can carry pinned annotations: standing user instructions, possibly conflicting statements, and a session outline for questions about order or overall progress. Search makes no model call. See "Frozen configuration" below.
-- **Graph expansion.** `strategy="graph"` keeps the earlier seed-and-expand search. Dense search seeds the graph. Hop, node, neighbor, and candidate limits bound expansion. The packer keeps whole original turns, protects top raw seeds, and can append cited summaries when they fit. Evidence items expose source IDs and traversal paths. `--raw-only` selects this path without hops, which gives a flat dense retrieval baseline.
+- **Hierarchical-key retrieval (default).** `SearchConfig(strategy="hierarchical")` scores every raw turn by fusing z-scored channels. These are the turn embedding, its leaf-scene summary, its session's best turn, BM25, and its own build-time statement, minus a length cost relative to the budget. On an index built with typed facts, the facet layer groups facts that share a subject and a relation cluster across sessions. It adds a question-to-facet channel only when the question names the subject of its closest facet. At budgets up to `compact_max_budget`, turns ranked below the raw share are given as their statements, grouped per session. The selected evidence can be organized by rank, time, or relation group. It can carry pinned annotations: standing user instructions, possibly conflicting statements, and a session outline for questions about order or overall progress. Search makes no model call. See "Frozen configuration" below.
+- **Graph expansion.** `strategy="graph"` keeps the seed-and-expand search over typed links. Dense search seeds the graph, and every seed stays a candidate. A turn reached through the walk scores its cosine plus `graph_weight` times the walk strength, capped at the score of the seed whose scene started the walk, so walk turns never outrank their seed. Hop, node, and neighbor limits bound expansion; `max_candidates` bounds seeds plus walk turns, and only walk turns are replaced when it is reached. The packer keeps whole original turns: the top `protected_seeds` seeds, the other candidates by score, then the remaining turns by cosine until the budget is full; it can append cited summaries when they fit. Evidence items expose source IDs and traversal paths. `--raw-only` selects this path without hops, which gives a flat dense retrieval baseline.
 - **Token accounting.** The evidence budget includes rendered headers and separators. Model usage records provider-reported input, output, and cached input tokens separately from that evidence count. Embedding calls and unknown LLM usage are outside the measured LLM total. `ask` makes one answering call.
 
 The bundled SQLite implementation uses exact dense search and local graph snapshots. Its runtime and storage costs depend on corpus size. Without a tokenizer file, the CLI budget uses UTF-8 bytes as a reproducible offline unit.
 
 ## Frozen configuration
 
-The `SearchConfig()` defaults are the configuration frozen on development data on 2026-12-03, before any test run. One configuration serves every benchmark; only the compact-statement rule depends on the budget.
+The `SearchConfig()` and `IndexConfig()` defaults are IdxMem v2, frozen on development data on 2026-12-05 before any v2 test run. One configuration serves every benchmark; only the compact-statement rule depends on the budget.
 
 | Setting | Value |
 |---|---|
 | Channel weights (turn, scene, session, BM25, statement) | 1, 0.35, 0.1, 0.1, 0.5 |
 | Length cost | 3 × turn tokens / budget |
-| Facet channel | weight 0.5, relation clusters at cosine 0.75, gated on a named subject |
 | Compact statements | lower-ranked turns beyond a 50% raw share, budgets ≤ 2,048 |
-| Organization | relation groups across sessions, then session groups, in time order |
+| Organization | session groups in time order, groups in rank order |
 | Annotations | up to 3 standing user instructions; a session outline (30% of the budget) for questions about order or overall progress |
+| Packing (`refill=True`) | annotations are paid for before selection; the selection budget is the largest one, to 8 tokens, at which nothing has to be dropped, so the leftover budget is refilled |
+| Typed facts | off (`IndexConfig(facts=False)`): the writer makes no fact-tagging calls and search uses no facet channel |
 
-There are two frozen variants. The facet layer is a single switch, `IndexConfig.facts`, so they differ only in what the index stores:
+Earlier variants, frozen on 2026-12-03, remain available as switches:
 
-- **Final-F.** Build with `IndexConfig(facts=True)`, or `"index": {"facts": true}` in a CLI config such as `examples/vllm-qwen.json`. The writer makes extra calls to tag typed facts (one call per 25 statements). Search then uses the gated facet channel and the cross-session relation groups.
-- **Final-noF.** Build with the default `IndexConfig()`, which stores no facts. The writer makes no extra calls. The same `SearchConfig()` skips the facet layer and groups the selected evidence by session, in time order. Everything else is identical, including the annotations.
-
-Search-time settings do not change between the variants. To search a Final-F index without the facet layer, pass `SearchConfig(facets=False)`.
+- **Final-noF.** `SearchConfig(refill=False)` on the default index. Selection uses the whole budget, and the lowest-ranked items are dropped until the annotations fit, which can leave budget unused.
+- **Final-F.** Build with `IndexConfig(facts=True)` (or `"index": {"facts": true}` in a CLI config) and search with `SearchConfig(refill=False)`. The writer tags typed facts (one call per 25 statements); search adds the gated facet channel (weight 0.5, relation clusters at cosine 0.75, used when the question names the subject of its closest facet) and groups related evidence across sessions. `SearchConfig(facets=False)` searches such an index without the facet layer.
 
 ## Evaluation and reproduction
 
@@ -126,7 +125,7 @@ idxmem --db atlas.sqlite3 --config examples/vllm-qwen.json evaluate \
 
 The runner exports per-question verbatim sources, evidence Recall, complete coverage, latency, answer text, and actual query LLM tokens when available. Gold IDs are used only for evaluation. Re-run with `--raw-only` for the flat-search control. Apply the benchmark's official scorer to the exported answers for accuracy or rubric scores.
 
-`examples/vllm-qwen.json` records the model options for a Qwen/BGE setup and builds the Final-F index (typed facts on); search uses the frozen defaults. The archived benchmark scores used additional dataset adapters and reader/packing settings. To report scores from this standalone package, rerun and record the dataset split, provider revisions, tokenizer, index settings, evidence budgets, and judge.
+`examples/vllm-qwen.json` records the model options for a Qwen/BGE setup and builds the default v2 index (no typed facts); search uses the frozen defaults. The archived benchmark scores used additional dataset adapters and reader/packing settings. To report scores from this standalone package, rerun and record the dataset split, provider revisions, tokenizer, index settings, evidence budgets, and judge.
 
 ## Development
 
