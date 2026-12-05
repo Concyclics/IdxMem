@@ -167,7 +167,7 @@ class IndexConfig:
             raise ValueError("Semantic threshold must be between zero and one")
 
 
-Strategy = Literal["hierarchical", "graph"]
+Strategy = Literal["hierarchical", "graph", "dense"]
 Organization = Literal["flat", "time", "rel", "rand"]
 
 
@@ -178,7 +178,10 @@ class SearchConfig:
     standing instructions and a session outline (30% of the budget) for questions about order or overall progress, with
     the pinned annotations paid for before selection so the leftover budget is refilled (`refill`). The gated facet
     channel is used only when the index stores typed facts (IndexConfig(facts=True), off by default). It makes no LLM
-    call. "graph" is the seed-and-expand path over typed links. Channel weights apply to z-scored channels."""
+    call. Channel weights apply to z-scored channels. "graph" adjusts the hierarchical ranking along a bounded walk over
+    hierarchy and typed links from its top `seed_k` turns (a reached turn gains `graph_weight` times the walk strength,
+    never above its seed; nothing is evicted; `graph_weight` 0 equals "hierarchical"). "dense" packs whole raw turns in
+    cosine order (the flat baseline)."""
     budget: int = 2048
     strategy: Strategy = "hierarchical"
     scene_weight: float = 0.35
@@ -200,25 +203,22 @@ class SearchConfig:
     seed_k: int = 32
     hops: int = 2
     max_nodes: int = 64
-    max_candidates: int = 96
     neighbors_per_type: int = 4
-    graph_weight: float = 0.25
-    protected_seeds: int = 2
-    summaries: bool = False
+    graph_weight: float = 1.0
     relations: tuple[Relation, ...] = RELATIONS
 
     def __post_init__(self) -> None:
-        limits = (self.seed_k, self.max_nodes, self.max_candidates, self.neighbors_per_type)
-        nonnegative = (self.budget, self.hops, self.protected_seeds)
+        limits = (self.seed_k, self.max_nodes, self.neighbors_per_type)
+        nonnegative = (self.budget, self.hops)
         if any(type(n) is not int or n < 1 for n in limits):
             raise ValueError("Search limits must be positive integers")
         if any(type(n) is not int or n < 0 for n in nonnegative):
-            raise ValueError("Budget, hops and protected seeds must be nonnegative integers")
-        if not 0 <= self.graph_weight <= 1:
-            raise ValueError("Graph weight must be between zero and one")
+            raise ValueError("Budget and hops must be nonnegative integers")
+        if not 0 <= self.graph_weight < float("inf"):
+            raise ValueError("Graph weight must be a nonnegative number")
         if len(set(self.relations)) != len(self.relations) or set(self.relations) - set(RELATIONS):
             raise ValueError("Relation types must be distinct, supported values")
-        if self.strategy not in ("hierarchical", "graph") or self.organize not in ("flat", "time", "rel", "rand"):
+        if self.strategy not in ("hierarchical", "graph", "dense") or self.organize not in ("flat", "time", "rel", "rand"):
             raise ValueError("Unknown search strategy or evidence organization")
         if not 0 < self.compact_share <= 1 or not 0 <= self.outline < 1 or not 0 <= self.facet_theta <= 1:
             raise ValueError("Compact share must be in (0, 1]; outline share and facet threshold in [0, 1)")

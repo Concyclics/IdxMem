@@ -1,15 +1,25 @@
-"""Dense raw-turn seeding, bounded graph expansion and whole-turn packing (SearchConfig(strategy="graph")).
+"""Graph expansion on top of the hierarchical ranking (SearchConfig(strategy="graph")) and the flat dense baseline
+(strategy="dense").
 
-Every dense seed is kept. A turn reached through the walk scores its raw cosine plus graph_weight times the walk
-strength, but never more than the seed whose scene started the walk, so walk candidates rank at or below their seed.
-max_candidates bounds the seeds plus the walk candidates; when it is reached, the weakest walk candidate is replaced,
-never a seed. Candidates are packed first (the top protected_seeds seeds, then by score, a seed before a walk candidate
-of equal score), then the remaining turns in raw-cosine order until the budget is full."""
+Graph expansion never replaces the hierarchical ranking; it adjusts it. The walk starts at the leaf scenes of the top
+seed_k turns of the hierarchical ranking and follows hierarchy and typed links (question-term entity boost; hop, node
+and neighbor limits). A turn t reached with walk strength s from seed o gets
+
+    max(h_t, min(h_t + graph_weight * s, h_o))
+
+where h is the hierarchical score (fused channels minus the length cost): the walk never lowers a score and never lifts
+a turn above the seed that reached it. Nothing is evicted; every turn keeps a place in the order (adjusted score, ties in
+hierarchical order), which is then selected, organized and packed exactly as hierarchical search does. With
+graph_weight 0 the result equals hierarchical search.
+
+The dense baseline packs whole raw turns in cosine order until the budget is full (no index, no walk)."""
 
 from collections import Counter
 from heapq import heappop, heappush
 from itertools import count
 from typing import Sequence
+
+import numpy as np
 
 from .graph import GraphView
 from .index import cosine, terms
@@ -23,109 +33,90 @@ def traversal_priority(edge: Edge, question_terms: set[str], target: Node) -> fl
     return edge.weight
 
 
-def search(
-    query: str, query_vector: Sequence[float], records: list[tuple[Turn, tuple[float, ...]]],
-    graph: GraphView | None, config: SearchConfig, counter: TokenCounter,
+def graph_scores(
+    query: str, scores: np.ndarray, cosines: np.ndarray, ids: Sequence[str], graph: GraphView, config: SearchConfig,
+) -> tuple[np.ndarray, dict[str, tuple[Edge, ...]], int]:
+    """Hierarchical scores adjusted along the walk from the top seed_k turns, the walk path of every lifted turn, and the
+    number of expanded graph nodes."""
+    scores = np.asarray(scores, dtype=float)
+    adjusted = scores.copy()
+    paths: dict[str, tuple[Edge, ...]] = {}
+    if not len(ids) or not config.graph_weight:
+        return adjusted, paths, 0
+    position = {uid: i for i, uid in enumerate(ids)}
+    seeds = [ids[i] for i in np.argsort(-scores, kind="stable")[:config.seed_k]]
+    scenes = graph.seeds(seeds)
+    question_terms = set(terms(query))
+    queue, sequence = [], count()
+    states: dict[tuple[str, int], float] = {}
+    expanded: set[str] = set()
+
+    def enqueue(node, depth, strength, path, origin):
+        state = (node.id, depth)
+        if strength > states.get(state, -1.0):
+            states[state] = strength
+            heappush(queue, (-strength, depth, next(sequence), node, path, origin))
+
+    for uid in seeds:
+        if uid in scenes:
+            enqueue(scenes[uid], 0, (1.0 + float(cosines[position[uid]])) / 2, (), uid)
+
+    while queue and len(expanded) < config.max_nodes:
+        negative, depth, _, node, path, origin = heappop(queue)
+        strength = -negative
+        if node.id in expanded:
+            continue
+        expanded.add(node.id)
+        if not node.children:
+            ceiling = scores[position[origin]]
+            for ref in node.source_ids:
+                if ref in position and ref != origin:
+                    i = position[ref]
+                    value = max(scores[i], min(scores[i] + config.graph_weight * strength, ceiling))
+                    if value > adjusted[i]:
+                        adjusted[i] = value
+                        paths[ref] = path or (Edge(node.id, ref, "hierarchy", 1.0, "Turn in the seed scene"),)
+        if depth == config.hops:
+            continue
+        adjacency = graph.neighbors(node, config.relations)
+        neighbors = [(edge, target) for edge, target in adjacency if edge.relation == "hierarchy"]
+        counts = Counter()
+        typed = sorted(((edge, target) for edge, target in adjacency if edge.relation != "hierarchy"),
+                       key=lambda link: (-traversal_priority(link[0], question_terms, link[1]),
+                                         link[0].relation, link[0].target))
+        for edge, target in typed:
+            if counts[edge.relation] < config.neighbors_per_type:
+                neighbors.append((edge, target))
+                counts[edge.relation] += 1
+        for edge, target in neighbors:
+            if edge.target not in expanded:
+                weight = traversal_priority(edge, question_terms, target)
+                enqueue(target, depth + 1, strength * (.9 * weight), (*path, edge), origin)
+    return adjusted, paths, len(expanded)
+
+
+def graph_order(scores: np.ndarray, adjusted: np.ndarray) -> np.ndarray:
+    """Turn positions by adjusted score, ties in hierarchical order (the stable order of the unadjusted scores)."""
+    scores = np.asarray(scores, dtype=float)
+    rank = np.empty(len(scores), dtype=np.int64)
+    rank[np.argsort(-scores, kind="stable")] = np.arange(len(scores))
+    return np.lexsort((rank, -np.asarray(adjusted, dtype=float)))
+
+
+def dense_search(
+    query_vector: Sequence[float], records: list[tuple[Turn, tuple[float, ...]]], config: SearchConfig,
+    counter: TokenCounter,
 ) -> SearchResult:
-    turns = {turn.id: turn for turn, _ in records}
-    raw_scores = {turn.id: cosine(query_vector, vector) for turn, vector in records}
-    rank = {uid: position for position, uid in enumerate(turns)}
-    ranked = sorted(turns, key=lambda uid: (-raw_scores[uid], rank[uid]))
-    seeds = ranked[:config.seed_k]
-    seed_set = set(seeds)
-    protected = seeds[:config.protected_seeds]
-    protected_set = set(protected)
-    candidates = {uid: (raw_scores[uid], ()) for uid in seeds}
-    walk_slots = max(0, config.max_candidates - len(seeds))
-    expanded: dict[str, tuple[Node, float, tuple[Edge, ...]]] = {}
-
-    def admit(uid, score, path):
-        if uid in candidates:
-            if score > candidates[uid][0]:
-                candidates[uid] = (score, path)
-            return
-        if len(candidates) - len(seed_set) >= walk_slots:
-            weakest = min((ref for ref in candidates if ref not in seed_set),
-                          key=lambda ref: (candidates[ref][0], -rank[ref]), default=None)
-            if weakest is None or (score, -rank[uid]) <= (candidates[weakest][0], -rank[weakest]):
-                return
-            del candidates[weakest]
-        candidates[uid] = (score, path)
-
-    if graph is not None and seeds:
-        scenes = graph.seeds(seeds)
-        question_terms = set(terms(query))
-        queue, sequence = [], count()
-        states = {}
-
-        def enqueue(node, depth, strength, path, origin):
-            state = (node.id, depth)
-            if strength > states.get(state, -1.0):
-                states[state] = strength
-                heappush(queue, (-strength, depth, next(sequence), node, path, origin))
-
-        for uid in seeds:
-            if uid in scenes:
-                enqueue(scenes[uid], 0, (1.0 + raw_scores[uid]) / 2, (), uid)
-
-        while queue and len(expanded) < config.max_nodes:
-            negative, depth, _, node, path, origin = heappop(queue)
-            strength = -negative
-            uid = node.id
-            if uid in expanded:
-                continue
-            expanded[uid] = (node, strength, path)
-            if not node.children:
-                ceiling = raw_scores[origin]
-                for ref in node.source_ids:
-                    if ref in turns and ref != origin:
-                        evidence_path = path or (Edge(uid, ref, "hierarchy", 1.0, "Turn in the seed scene"),)
-                        admit(ref, min(raw_scores[ref] + config.graph_weight * strength, ceiling), evidence_path)
-            if depth == config.hops:
-                continue
-            adjacency = graph.neighbors(node, config.relations)
-            neighbors = [(edge, target) for edge, target in adjacency if edge.relation == "hierarchy"]
-            counts = Counter()
-            typed = sorted(((edge, target) for edge, target in adjacency if edge.relation != "hierarchy"),
-                           key=lambda link: (-traversal_priority(link[0], question_terms, link[1]),
-                                             link[0].relation, link[0].target))
-            for edge, target in typed:
-                if counts[edge.relation] < config.neighbors_per_type:
-                    neighbors.append((edge, target))
-                    counts[edge.relation] += 1
-            for edge, target in neighbors:
-                if edge.target not in expanded:
-                    weight = traversal_priority(edge, question_terms, target)
-                    enqueue(target, depth + 1, strength * (.9 * weight), (*path, edge), origin)
-
+    """Whole raw turns in cosine order (ties in turn order) until the budget is full."""
+    scores = [cosine(query_vector, vector) for _, vector in records]
+    order = sorted(range(len(records)), key=lambda i: (-scores[i], i))
     selected, blocks = [], []
-
-    def offer(item: Evidence, block: str) -> bool:
+    for i in order:
+        turn = records[i][0]
+        block = turn.render()
         if counter.count("\n\n".join([*blocks, block])) > config.budget:
-            return False
-        selected.append(item)
+            continue
+        selected.append(Evidence("turn", turn.id, (turn.id,), turn.text, scores[i]))
         blocks.append(block)
-        return True
-
-    order = [*protected, *sorted((uid for uid in candidates if uid not in protected_set),
-                                key=lambda uid: (-candidates[uid][0], uid not in seed_set, rank[uid]))]
-    for uid in order:
-        turn = turns[uid]
-        score, path = candidates[uid]
-        offer(Evidence("turn", uid, (uid,), turn.text, score, path), turn.render())
-    for uid in ranked:
-        if uid not in candidates:
-            turn = turns[uid]
-            offer(Evidence("turn", uid, (uid,), turn.text, raw_scores[uid]), turn.render())
-
-    if config.summaries:
-        # Prefer local annotations with explicit source pointers after verbatim evidence.
-        for uid, (node, strength, path) in sorted(expanded.items(), key=lambda item: (-item[1][1], item[0])):
-            summary = node.description.summary
-            refs = ", ".join(node.source_ids)
-            offer(Evidence("summary", uid, node.source_ids, summary, strength, path),
-                  f"[Summary | sources: {refs}] {summary}")
-
     context = "\n\n".join(blocks)
-    return SearchResult(tuple(selected), context, counter.count(context) if context else 0,
-                        len(candidates), len(expanded))
+    return SearchResult(tuple(selected), context, counter.count(context) if context else 0, len(records), 0)

@@ -11,7 +11,7 @@ import numpy as np
 from .graph import GraphBackendError, GraphStore, GraphVersion, LocalGraph
 from .index import SessionLinker, build_tree, parse_description, parse_tagged, tag_request, unit_vectors
 from .hierarchy import facet_layer, hierarchical_search
-from .retrieval import search
+from .retrieval import dense_search
 from .storage import Store, load_turn, wire
 from .types import (Answer, AppendResult, Description, Edge, EmbeddingModel, Fact, IndexConfig, LanguageModel,
                     ModelResponse, Node, RefreshResult, SearchConfig, SearchResult, Statement, TokenCounter, Turn)
@@ -207,27 +207,30 @@ class IdxMem:
         if config.budget == 0:
             return SearchResult((), "", 0, 0, 0)
         vector, = unit_vectors(self.embedder, [question])
+        walk = config.strategy == "graph" and config.graph_weight > 0
         with self.store.transaction() as db:
             self.store.check_dimensions(db, len(vector))
             records = [(load_turn(r), tuple(json.loads(r["vector"]))) for r in
                        db.execute("SELECT id,session_id,speaker,text,timestamp,vector FROM turns ORDER BY sequence")]
-            if config.strategy == "hierarchical":
-                nodes = self.store.nodes(db)
-        if config.strategy == "hierarchical":
-            return hierarchical_search(question, vector, records, nodes, config, self.counter,
-                                       lambda texts: self._vectors(texts, store=False))
-        with self.store.transaction() as db:
-            if not records or not config.hops or not config.graph_weight:
-                return search(question, vector, records, None, config, self.counter)
-            if self.graph_store is not None:
+            if config.strategy == "dense":
+                return dense_search(vector, records, config, self.counter)
+            nodes = self.store.nodes(db)
+            if walk:
                 version = self.store.graph_version(db)
-                try:
-                    return self.graph_store.read(self.store.graph_bank, version,
-                                                 lambda graph: search(question, vector, records, graph, config, self.counter))
-                except GraphBackendError:
-                    pass
-            local = LocalGraph(self.store.nodes(db), self.store.edges(db, self.index.links_per_type))
-        return search(question, vector, records, local, config, self.counter)
+                edges = self.store.edges(db, self.index.links_per_type)
+
+        def run(graph=None):
+            return hierarchical_search(question, vector, records, nodes, config, self.counter,
+                                       lambda texts: self._vectors(texts, store=False), graph)
+
+        if not walk or not records:
+            return run()
+        if self.graph_store is not None:
+            try:
+                return self.graph_store.read(self.store.graph_bank, version, run)
+            except GraphBackendError:
+                pass
+        return run(LocalGraph(nodes, edges))
 
     def ask(self, question: str, config: SearchConfig | None = None, *, max_tokens: int = 512) -> Answer:
         if type(max_tokens) is not int or max_tokens < 1:

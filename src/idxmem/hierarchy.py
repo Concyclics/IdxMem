@@ -26,7 +26,9 @@ from typing import Callable, Sequence
 
 import numpy as np
 
-from .types import Evidence, Node, SearchConfig, SearchResult, TokenCounter, Turn
+from .graph import GraphView
+from .retrieval import graph_order, graph_scores
+from .types import Edge, Evidence, Node, SearchConfig, SearchResult, TokenCounter, Turn
 
 
 TOKEN = re.compile(r"[a-z0-9]+")
@@ -175,7 +177,10 @@ class Budget:
 def hierarchical_search(
     question: str, query_vector: Sequence[float], records: list[tuple[Turn, tuple[float, ...]]], nodes: dict[str, Node],
     config: SearchConfig, counter: TokenCounter, embed: Callable[[Sequence[str]], np.ndarray],
+    graph: GraphView | None = None,
 ) -> SearchResult:
+    """Hierarchical-key search; with a graph view (strategy="graph"), the ranking is first adjusted along the walk from
+    its top seeds (idxmem.retrieval.graph_scores)."""
     turns = [turn for turn, _ in records]
     n = len(turns)
     if not n or config.budget == 0:
@@ -215,7 +220,13 @@ def hierarchical_search(
         + config.lexical_weight * zscore(lexical) + config.statement_weight * zscore(statement)
     if use_facets:
         fused = fused + config.facet_weight * facet_channel(facets, q, n)
-    order = np.argsort(-(fused - config.length_cost * tokens / config.budget), kind="stable")
+    score = fused - config.length_cost * tokens / config.budget
+    order = np.argsort(-score, kind="stable")
+    paths: dict[str, tuple[Edge, ...]] = {}
+    expanded = 0
+    if graph is not None:
+        adjusted, paths, expanded = graph_scores(question, score, turn_cos, [t.id for t in turns], graph, config)
+        order = graph_order(score, adjusted)
 
     compact = defaultdict(list)
     for i, text in zip(owner, texts):
@@ -242,10 +253,10 @@ def hierarchical_search(
         items = select(order, turns, rendered, compact, chrono, cap, share, budget, indexed)
         conflicts = conflict_pairs(items, owner, texts, vectors, q) if config.conflicts else []
         groups = organize(items, config.organize, facets, q, conflicts, question)
-        return render(groups, pinned, turns, config.budget, budget, len(order))
+        return render(groups, pinned, turns, config.budget, budget, len(order), paths, expanded)
 
     result = refill(build, config.budget) if config.refill else build(config.budget)[0]
-    return result if result is not None else SearchResult((), "", 0, len(order), 0)
+    return result if result is not None else SearchResult((), "", 0, len(order), expanded)
 
 
 def refill(build: Callable[[int], tuple[SearchResult | None, int]], cap: int, resolution: int = 8) -> SearchResult | None:
@@ -443,10 +454,12 @@ def organize(items: list[Item], mode: str, facets: Facets | None, q, conflicts, 
     return groups
 
 
-def render(groups, pinned, turns, cap, budget: Budget, candidates: int) -> tuple[SearchResult | None, int]:
+def render(groups, pinned, turns, cap, budget: Budget, candidates: int, paths=None,
+           expanded: int = 0) -> tuple[SearchResult | None, int]:
     """Render groups after the pinned annotations; annotations cost tokens, so the lowest-ranked item is dropped until
     the exact context fits the budget. Returns the result (None if the annotations alone exceed the budget) and the
-    number of dropped items."""
+    number of dropped items. Whole turns lifted by the graph walk carry their walk path."""
+    paths = paths or {}
     dropped = 0
     while True:
         blocks, evidence = [], []
@@ -469,14 +482,14 @@ def render(groups, pinned, turns, cap, budget: Budget, candidates: int) -> tuple
                                              m.text, float(-m.rank)))
                 else:
                     t = turns[m.idx[0]]
-                    evidence.append(Evidence("turn", t.id, (t.id,), t.text, float(-m.rank)))
+                    evidence.append(Evidence("turn", t.id, (t.id,), t.text, float(-m.rank), paths.get(t.id, ())))
         context = "\n\n".join(blocks)
         size = budget.cost(context) if context else 0
         members = [m for g in groups for m in g[0]]
         if size <= cap or not members:
             if size > cap:
                 return None, dropped
-            return SearchResult(tuple(evidence), context, size, candidates, 0), dropped
+            return SearchResult(tuple(evidence), context, size, candidates, expanded), dropped
         worst = max(members, key=lambda x: x.rank)
         groups = [([m for m in g[0] if m is not worst], g[1]) for g in groups]
         dropped += 1

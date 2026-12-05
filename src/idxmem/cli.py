@@ -41,7 +41,7 @@ def configure(args) -> tuple[IdxMem, SearchConfig]:
     if getattr(args, "budget", None) is not None:
         search = replace(search, budget=args.budget)
     if getattr(args, "raw_only", False):
-        search = replace(search, strategy="graph", hops=0)
+        search = replace(search, strategy="dense")
 
     base = os.environ.get("IDXMEM_API_BASE_URL", "http://127.0.0.1:8000/v1")
     key = os.environ.get("IDXMEM_API_KEY")
