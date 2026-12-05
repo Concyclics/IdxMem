@@ -92,12 +92,16 @@ class MemoryTests(TestCase):
         ])
         question = "Booking a Kyoto dinner venue for Project Atlas?"
         cfg = SearchConfig(strategy="graph", seed_k=1, budget=240, hops=1, relations=("entity",), max_candidates=2)
-        self.assertEqual(mem.search(question, cfg).verbatim_source_ids, ("newer",))
+        before = mem.search(question, cfg)
+        self.assertEqual(before.verbatim_source_ids, ("newer", "older"))   # dense order refills the budget
+        self.assertEqual((before.candidates, before.evidence[-1].path), (1, ()))
         mem.refresh_pending()
         result = mem.search(question, cfg)
         self.assertEqual(result.verbatim_source_ids, ("newer", "older"))
         self.assertEqual(result.evidence[-1].path[0].relation, "entity")
-        self.assertEqual(mem.search(question, replace(cfg, hops=0)).verbatim_source_ids, ("newer",))
+        self.assertLessEqual(result.evidence[-1].score, result.evidence[0].score)
+        flat = mem.search(question, replace(cfg, hops=0))
+        self.assertEqual((flat.candidates, flat.evidence[-1].path), (1, ()))
         self.assertLessEqual(mem.search(question, replace(cfg, budget=85)).evidence_tokens, 85)
         self.assertEqual(mem.search(question, replace(cfg, budget=0)).context, "")
         self.assertEqual(mem.ask(question, cfg).usage.total_tokens, 30)
@@ -105,6 +109,26 @@ class MemoryTests(TestCase):
         self.assertEqual(usage["answer"]["calls"], 1)
         self.assertEqual(usage["extract"]["calls"], 2)
         self.assertEqual(result.candidates, 2)
+
+    def test_graph_walk_keeps_every_seed_and_ranks_walk_turns_at_or_below_their_seed(self):
+        from math import cos, sin
+        from idxmem.graph import LocalGraph
+        from idxmem.retrieval import search
+
+        angle = {"s1": .9, "s2": .8, "w1": .7, "w2": .6, "w3": .5}
+        records = [(Turn(uid, "s", "user", f"turn {uid}"), (c, (1 - c * c) ** .5)) for uid, c in angle.items()]
+        leaves = {"L1": Node("L1", "s", 1, Description("scene one"), ("s1", "w1", "w2", "w3"), (), (1.0, 0.0)),
+                  "L2": Node("L2", "s", 1, Description("scene two"), ("s2",), (), (1.0, 0.0))}
+        graph = LocalGraph(leaves, [])
+        cfg = SearchConfig(strategy="graph", seed_k=2, max_candidates=3, hops=1, protected_seeds=1, budget=5000)
+        result = search("q", (1.0, 0.0), records, graph, cfg, ByteCounter())
+        self.assertEqual(result.verbatim_source_ids, ("s1", "w1", "s2", "w2", "w3"))
+        score = {e.id: e.score for e in result.evidence}
+        self.assertAlmostEqual(score["w1"], score["s1"])        # .7 + .25 * .95 capped at its seed's .9
+        self.assertEqual(result.candidates, 3)                   # both seeds plus one walk turn
+        self.assertTrue(result.evidence[1].path and not result.evidence[3].path)
+        none = search("q", (1.0, 0.0), records, graph, replace(cfg, max_candidates=2), ByteCounter())
+        self.assertEqual((none.candidates, none.verbatim_source_ids), (2, ("s1", "s2", "w1", "w2", "w3")))
 
     def test_concurrent_append_does_not_publish_an_old_refresh(self):
         entered, release = Event(), Event()

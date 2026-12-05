@@ -1,4 +1,10 @@
-"""Dense raw-turn seeding, bounded graph expansion and whole-turn packing."""
+"""Dense raw-turn seeding, bounded graph expansion and whole-turn packing (SearchConfig(strategy="graph")).
+
+Every dense seed is kept. A turn reached through the walk scores its raw cosine plus graph_weight times the walk
+strength, but never more than the seed whose scene started the walk, so walk candidates rank at or below their seed.
+max_candidates bounds the seeds plus the walk candidates; when it is reached, the weakest walk candidate is replaced,
+never a seed. Candidates are packed first (the top protected_seeds seeds, then by score, a seed before a walk candidate
+of equal score), then the remaining turns in raw-cosine order until the budget is full."""
 
 from collections import Counter
 from heapq import heappop, heappush
@@ -25,10 +31,12 @@ def search(
     raw_scores = {turn.id: cosine(query_vector, vector) for turn, vector in records}
     rank = {uid: position for position, uid in enumerate(turns)}
     ranked = sorted(turns, key=lambda uid: (-raw_scores[uid], rank[uid]))
-    seeds = ranked[:min(config.seed_k, config.max_candidates)]
+    seeds = ranked[:config.seed_k]
+    seed_set = set(seeds)
     protected = seeds[:config.protected_seeds]
     protected_set = set(protected)
     candidates = {uid: (raw_scores[uid], ()) for uid in seeds}
+    walk_slots = max(0, config.max_candidates - len(seeds))
     expanded: dict[str, tuple[Node, float, tuple[Edge, ...]]] = {}
 
     def admit(uid, score, path):
@@ -36,8 +44,8 @@ def search(
             if score > candidates[uid][0]:
                 candidates[uid] = (score, path)
             return
-        if len(candidates) == config.max_candidates:
-            weakest = min((ref for ref in candidates if ref not in protected_set),
+        if len(candidates) - len(seed_set) >= walk_slots:
+            weakest = min((ref for ref in candidates if ref not in seed_set),
                           key=lambda ref: (candidates[ref][0], -rank[ref]), default=None)
             if weakest is None or (score, -rank[uid]) <= (candidates[weakest][0], -rank[weakest]):
                 return
@@ -50,29 +58,29 @@ def search(
         queue, sequence = [], count()
         states = {}
 
-        def enqueue(node, depth, strength, path):
+        def enqueue(node, depth, strength, path, origin):
             state = (node.id, depth)
             if strength > states.get(state, -1.0):
                 states[state] = strength
-                heappush(queue, (-strength, depth, next(sequence), node, path))
+                heappush(queue, (-strength, depth, next(sequence), node, path, origin))
 
         for uid in seeds:
             if uid in scenes:
-                enqueue(scenes[uid], 0, (1.0 + raw_scores[uid]) / 2, ())
+                enqueue(scenes[uid], 0, (1.0 + raw_scores[uid]) / 2, (), uid)
 
         while queue and len(expanded) < config.max_nodes:
-            negative, depth, _, node, path = heappop(queue)
+            negative, depth, _, node, path, origin = heappop(queue)
             strength = -negative
             uid = node.id
             if uid in expanded:
                 continue
             expanded[uid] = (node, strength, path)
             if not node.children:
+                ceiling = raw_scores[origin]
                 for ref in node.source_ids:
-                    if ref in turns and ref not in protected_set:
+                    if ref in turns and ref != origin:
                         evidence_path = path or (Edge(uid, ref, "hierarchy", 1.0, "Turn in the seed scene"),)
-                        if path or ref not in candidates:
-                            admit(ref, raw_scores[ref] + config.graph_weight * strength, evidence_path)
+                        admit(ref, min(raw_scores[ref] + config.graph_weight * strength, ceiling), evidence_path)
             if depth == config.hops:
                 continue
             adjacency = graph.neighbors(node, config.relations)
@@ -88,7 +96,7 @@ def search(
             for edge, target in neighbors:
                 if edge.target not in expanded:
                     weight = traversal_priority(edge, question_terms, target)
-                    enqueue(target, depth + 1, strength * (.9 * weight), (*path, edge))
+                    enqueue(target, depth + 1, strength * (.9 * weight), (*path, edge), origin)
 
     selected, blocks = [], []
 
@@ -100,11 +108,15 @@ def search(
         return True
 
     order = [*protected, *sorted((uid for uid in candidates if uid not in protected_set),
-                                key=lambda uid: (-candidates[uid][0], rank[uid]))]
+                                key=lambda uid: (-candidates[uid][0], uid not in seed_set, rank[uid]))]
     for uid in order:
         turn = turns[uid]
         score, path = candidates[uid]
         offer(Evidence("turn", uid, (uid,), turn.text, score, path), turn.render())
+    for uid in ranked:
+        if uid not in candidates:
+            turn = turns[uid]
+            offer(Evidence("turn", uid, (uid,), turn.text, raw_scores[uid]), turn.render())
 
     if config.summaries:
         # Prefer local annotations with explicit source pointers after verbatim evidence.
